@@ -1,5 +1,5 @@
 {
-  "generatedAtUtc": "2026-12-29T12:28:26.342Z",
+  "generatedAtUtc": "2026-12-29T17:14:07.348Z",
   "spoHostname": "contoso.sharepoint.com",
   "targetPage": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx",
   "securityNotes": [
@@ -60,6 +60,24 @@
         "pngBytes": 5008,
         "svg": "contoso-hq-desk-2a-01.svg",
         "svgBytes": 2921
+      }
+    },
+    {
+      "slug": "contoso-hq-room-2b",
+      "placeType": "room",
+      "displayName": "Sala 2B - Inovação",
+      "placeId": "44444444-4444-4444-8444-444444444444",
+      "buildingPlaceId": "11111111-1111-4111-8111-111111111111",
+      "buildingName": "Contoso HQ",
+      "floorName": "Andar 2",
+      "sectionName": "Ala B",
+      "addressText": "100 Main Street, Redmond, WA",
+      "url": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx?placeId=44444444-4444-4444-8444-444444444444",
+      "files": {
+        "png": "contoso-hq-room-2b.png",
+        "pngBytes": 4999,
+        "svg": "contoso-hq-room-2b.svg",
+        "svgBytes": 2896
       }
     }
   ]

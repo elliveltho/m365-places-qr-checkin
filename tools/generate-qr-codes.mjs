@@ -53,6 +53,17 @@ const EXAMPLE_PAYLOAD = {
       floorName: 'Andar 2',
       sectionName: 'Ala A',
       addressText: '100 Main Street, Redmond, WA'
+    },
+    {
+      slug: 'contoso-hq-room-2b',
+      placeType: 'room',
+      displayName: 'Sala 2B - Inovação',
+      placeId: '44444444-4444-4444-8444-444444444444',
+      buildingPlaceId: '11111111-1111-4111-8111-111111111111',
+      buildingName: 'Contoso HQ',
+      floorName: 'Andar 2',
+      sectionName: 'Ala B',
+      addressText: '100 Main Street, Redmond, WA'
     }
   ]
 };
@@ -260,6 +271,12 @@ function getBadgeMeta(placeType) {
         cssClass: 'badge-desk',
         actionHint: 'Realiza o check-in da sua estação de trabalho/mesa reservada.'
       };
+    case 'room':
+      return {
+        label: 'SALA RESERVÁVEL / MEETING ROOM',
+        cssClass: 'badge-room',
+        actionHint: 'Realiza o check-in da sala de reunião reservada no Microsoft Places.'
+      };
     default:
       return {
         label: 'LOCAL (Microsoft Places)',
@@ -335,6 +352,8 @@ function buildPrintableCardsHtml(targetPage, cards) {
       --floor-fg: #1967d2;
       --desk-bg: #fef7e0;
       --desk-fg: #b06000;
+      --room-bg: #f3e8fd;
+      --room-fg: #6b21a8;
       --other-bg: #edeff2;
       --other-fg: #3e4c59;
     }
@@ -432,6 +451,7 @@ function buildPrintableCardsHtml(targetPage, cards) {
     .badge-building { background: var(--building-bg); color: var(--building-fg); }
     .badge-floor    { background: var(--floor-bg); color: var(--floor-fg); }
     .badge-desk     { background: var(--desk-bg); color: var(--desk-fg); }
+    .badge-room     { background: var(--room-bg); color: var(--room-fg); }
     .badge-other    { background: var(--other-bg); color: var(--other-fg); }
 
     .card-title {

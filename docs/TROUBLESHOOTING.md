@@ -50,7 +50,27 @@ Este guia reúne as **lições reais validadas em implantação**, além dos err
 - **Sintoma:** `Connect-MgGraph` ou `Connect-PnPOnline` parece travado no terminal.
 - **Causa raiz:** em terminais embutidos do Windows (VS Code, Windows Terminal ou subprocessos), o prompt do **Web Account Manager (WAM)** ou do navegador frequentemente abre **atrás de outras janelas**.
 - **Solução:** verifique sempre o ícone piscando na barra de tarefas ou use `Alt+Tab` para concluir o login.
-- **Nota de verificação:** as etapas `04` (descoberta Graph automática) e `05 -VerifyOnly` requerem sessão interativa WAM/browser concluída para executar as leituras no Microsoft Graph.
+- **Nota de verificação:** em execução ao vivo, as etapas `04` (descoberta Graph automática) e `05 -VerifyOnly` requerem sessão interativa WAM/browser concluída para executar as leituras no Microsoft Graph.
+
+### 1.8 Poluição do *return pipeline* por avisos WAM em subprocessos `pwsh` (`Common` / `05`)
+- **Sintoma:** ao invocar um subprocesso `pwsh` isolado para retornar JSON estruturado, o chamador recebe um `Object[]` em vez do objeto esperado (por exemplo, quebrando a avaliação booleana de `$verifyResult.allChecksPassed`).
+- **Causa raiz:** avisos de autenticação do WAM ou saída informativa gravada no *stdout* do subprocesso acabam misturados ao *return pipeline* da função PowerShell.
+- **Solução aplicada em `deploy/PlacesDeploy.Common.psm1` e `deploy/05-Deploy-AllAndVerify.ps1`:** redirecionar a execução do subprocesso com **`| Out-Host`**, garantindo que apenas o resultado estruturado (lido do arquivo temporário/saída controlada) retorne no pipeline.
+
+### 1.9 `/v1.0/sites/{siteId}/pages` omitindo páginas `SingleWebPartAppPage` e `/lists` ocultando `SitePages` (`05 -VerifyOnly`)
+- **Sintoma:** o healthcheck `-VerifyOnly` retorna falso negativo indicando que `checkin.aspx` não existe, mesmo com a página publicada e acessível no navegador.
+- **Causa raiz:** no Microsoft Graph v1.0, `GET /v1.0/sites/{siteId}/pages` pode omitir páginas do tipo **`SingleWebPartAppPage`**, e `GET /v1.0/sites/{siteId}/lists` oculta a biblioteca de sistema `SitePages`.
+- **Solução aplicada em `deploy/05-Deploy-AllAndVerify.ps1`:** estratégia de fallback multi-etapas: (1) consulta `/pages` sem cast de tipo; (2) inspeção de `canvasLayout`; e (3) busca direta na biblioteca por `displayName` localizado (`Site Pages`, `Páginas do Site`, `Páginas del sitio`, `Pages du site`, etc.), seguida de leitura explícita em `/items/{id}/fields` e `/versions`.
+
+### 1.10 Falha em `Get-PnPApp -Identity $solutionId` durante rollback (`05 -Uninstall`)
+- **Sintoma:** o rollback via `-Uninstall` não encontra ou falha ao despublicar/remover o pacote `.sppkg` usando o `ProductId` do manifesto.
+- **Causa raiz:** no Tenant App Catalog, o campo **`Id` (`UniqueId`)** do item frequentemente difere do `ProductId` declarado em `package-solution.json`.
+- **Solução aplicada em `deploy/05-Deploy-AllAndVerify.ps1`:** realizar correspondência no App Catalog por `Id` (`UniqueId`), `ProductId` e `Title`; executar `Uninstall-PnPApp` no site antes da remoção do catálogo; passar `-Force` dinamicamente (conforme parâmetros disponíveis na versão do `PnP.PowerShell`) e utilizar `$existingApp.Id` em `Unpublish-PnPApp` e `Remove-PnPApp`.
+
+### 1.11 Salas `#microsoft.graph.room` sem `mailboxDetails`
+- **Sintoma:** ao escanear o QR Code de uma sala reservável (`#microsoft.graph.room`), a resolução de agenda falha ou acusa ausência de caixa de correio, mesmo com a sala configurada no Exchange Online.
+- **Causa raiz:** diferentemente de mesas (`#microsoft.graph.desk`), que retornam `mailboxDetails.emailAddress`, objetos `#microsoft.graph.room` no Microsoft Graph v1.0 expõem **`emailAddress` diretamente na raiz**.
+- **Solução aplicada em `PlacesHybridGraphService.ts`:** fallback explícito de `mailboxDetails.emailAddress` para `emailAddress` na raiz do objeto retornado por `GET /places/{placeId}`, acompanhado de suporte a `includeRooms` nos scripts `01` e `04` e badge dedicado (`badgeRoom`) na UI e nos cartazes A4.
 
 ---
 
@@ -63,6 +83,7 @@ Este guia reúne as **lições reais validadas em implantação**, além dos err
 | **HTTP 404** | `GET /places/{placeId}` | `placeId` inexistente, excluído no Places ou UUID de exemplo (`11111111-...`) usado em tenant real | Valide o UUID real da unidade via etapa `04` ou consulta Graph `/v1.0/places/microsoft.graph.building`. |
 | **HTTP 404** | `GET /places/{deskPlaceId}/checkIns/{iCalUId}` | Comportamento **normal** no Cenário A (reserva ainda sem check-in) **ou** uso acidental de `event.id` em vez de `iCalUId` | Se for antes do clique de check-in, é esperado. Em chamadas customizadas, garanta que o segmento final seja sempre `iCalUId`. |
 | **HTTP 400** | `POST /places/{deskPlaceId}/checkIns` | Janela de reserva fora do horário permitido ou `calendarEventId` diferente do `iCalUId` da reserva | Confirme o horário UTC/local da reserva e que a sala/mesa aceitou o convite (`accepted`). |
+| **HTTP 429 / 503** | Qualquer endpoint Graph v1.0 | *Throttling* temporário ou indisponibilidade transitória do serviço Microsoft Graph | A Web Part detecta via `isThrottlingOrUnavailableError`, respeita o cabeçalho `Retry-After` na mensagem amigável (`getFriendlyGraphErrorMessage`) e **não faz retry automático em `POST`**. Aguarde o intervalo indicado e tente novamente. |
 | **Cenário `pendingResourceAccept`** | Tela da Web Part | O usuário reservou a mesa, mas a caixa de recurso ainda não retornou `accepted` | Aguarde o processamento automático do Exchange Online e clique em **Atualizar**. |
 
 ---
@@ -79,4 +100,4 @@ Este guia reúne as **lições reais validadas em implantação**, além dos err
 
 Os scripts gravam relatórios JSON sanitizados em `logs/` (ignorado pelo Git). Ao compartilhar um log em uma issue:
 1. Confirme que não há `tenantId`, UPNs reais, domínios privados ou GUIDs de locais do seu tenant.
-2. Os campos sensíveis (`access_token`, `refresh_token`, `id_token`, `authorization`, `client_secret`, `password`, `credential`) são automaticamente removidos por `Write-SanitizedDeployLog`, mas **sempre revise manualmente antes de publicar**.
+2. Os campos sensíveis (`access_token`, `refresh_token`, `id_token`, `authorization`, `client_secret`, `password`, `credential`) e tokens JWT brutos (`eyJ...`) são automaticamente removidos/mascarados por `Remove-SensitiveFields` / `Write-SanitizedDeployLog`, mas **sempre revise manualmente antes de publicar**.

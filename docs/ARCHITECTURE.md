@@ -21,7 +21,16 @@ Na abertura da página, `extractPlaceIdFromSearch` lê os parâmetros da query s
 4. `local`
 5. Fallback: propriedade `defaultPlaceId` configurada no Painel de Propriedades da Web Part.
 
-Todo identificador é validado por regex UUID estrita, **rejeitando o UUID nulo** (`00000000-0000-0000-0000-000000000000`). Para `floor`, `desk` e `room`, a Web Part percorre `parentId` até no máximo **4 níveis** para identificar `sectionName`, `floorName`, `buildingPlaceId`, `buildingName` e endereço.
+Todo identificador é validado por regex UUID estrita, **rejeitando o UUID nulo** (`00000000-0000-0000-0000-000000000000`). Para `floor`, `desk` e `room`, a Web Part percorre `parentId` em `_populateAncestors` até no máximo **4 níveis** (com proteção contra ciclos por alias de ID) para identificar `sectionName`, `floorName`, `buildingPlaceId`, `buildingName` e endereço.
+
+### Diferença de E-mail entre Mesas (`#microsoft.graph.desk`) e Salas (`#microsoft.graph.room`)
+
+Na resposta de `GET /places/{placeId}` do Microsoft Graph v1.0:
+
+- **Mesas (`#microsoft.graph.desk`):** o endereço de recurso geralmente é exposto em `mailboxDetails.emailAddress`.
+- **Salas reserváveis (`#microsoft.graph.room`):** o Graph expõe **`emailAddress` diretamente na raiz do objeto**, sem `mailboxDetails`.
+
+Por isso, `PlacesHybridGraphService` resolve o e-mail da estação com fallback explícito (`mailboxDetails.emailAddress` → `emailAddress` na raiz), e a UI apresenta badge específico (`badgeRoom`, PT-BR / EN-US) quando o local é uma sala reservável.
 
 ---
 
@@ -80,7 +89,7 @@ sequenceDiagram
     User->>UI: Abre URL do QR Code (?placeId=UUID)
     UI->>Svc: resolvePlaceContext(placeId)
     Svc->>Graph: GET /places/{deskPlaceId}
-    Graph-->>Svc: desk/room (mailboxDetails.emailAddress + parentId)
+    Graph-->>Svc: desk (mailboxDetails.emailAddress) ou room (emailAddress na raiz) + parentId
 
     UI->>Svc: evaluateDeskState(place)
     Svc->>Graph: GET /me/calendarView (Prefer: outlook.timezone="UTC")
@@ -126,7 +135,7 @@ O serviço `PlacesHybridGraphService` **não** possui helper HTTP genérico e re
 | # | Método | Endpoint Microsoft Graph v1.0 | Finalidade | Escopo Delegado |
 | --- | --- | --- | --- | --- |
 | 1 | `GET` | `/me` | Obter `id`, `displayName`, `userPrincipalName` e `mail` do usuário conectado | `User.Read` |
-| 2 | `GET` | `/places/{placeId}` | Resolver tipo do local (`building`, `floor`, `desk`, `room`), `mode`, `mailboxDetails` e hierarquia (`parentId`) | `Place.Read.All` |
+| 2 | `GET` | `/places/{placeId}` | Resolver tipo do local (`building`, `floor`, `desk`, `room`), `mode`, `mailboxDetails.emailAddress` (ou `emailAddress` raiz em salas) e hierarquia (`parentId`) | `Place.Read.All` |
 | 3 | `GET` | `/me/settings/workHoursAndLocations/occurrencesView(startDateTime='...',endDateTime='...')` | Consultar a localização de trabalho atual do usuário no dia local | `User.Read` / `Calendars.ReadWrite`* |
 | 4 | `POST` | `/me/settings/workHoursAndLocations/occurrences/setCurrentLocation` | Gravar `workLocationType: 'office'`, `placeId` do prédio e `updateScope: 'currentDay'` | `Calendars.ReadWrite`* |
 | 5 | `GET` | `/me/calendarView` | Listar reservas do usuário no dia (header `Prefer: outlook.timezone="UTC"`, `$top=50`) | `Calendars.ReadWrite` |
@@ -176,13 +185,16 @@ Por ser compartilhado por **todas** as soluções SPFx do tenant:
 
 ---
 
-## 7. Controles de Segurança Client-Side
+## 7. Controles de Segurança, Resiliência e Sanitização
 
 - **Escape contra XSS:** todo dado dinâmico retornado pelo Microsoft Graph (`displayName`, `addressText`, `subject`, `userPrincipalName`, mensagens de erro) é renderizado com `escape()` de `@microsoft/sp-lodash-subset`.
-- **Zero auto-check-in:** carregar a página a partir de um QR Code **nunca** dispara `POST` de escrita automaticamente. Toda ação mutável exige clique explícito do usuário autenticado.
+- **Zero auto-check-in e bloqueio de duplo clique concorrente:** carregar a página a partir de um QR Code **nunca** dispara `POST` de escrita automaticamente. Toda ação mutável exige clique explícito e é protegida por travas de estado (`_fetchInFlight` / `_submitting`) contra cliques simultâneos ou requisições duplicadas.
+- **Validação estrita de URL e limpeza de estado:** `OfficeCheckInWebPart.ts` valida URLs externas como **HTTPS sem credenciais embutidas** (prevenção de Open Redirect e vazamento) e limpa o estado exibido quando parâmetros de URL falham na validação.
+- **Parse defensivo de datas e eventos:** `PlacesHybridGraphService.ts` trata datas `YYYY-MM-DD`, timestamps com **frações de segundo de 7 dígitos** (padrão .NET/Graph) e eventos `isAllDay` avaliados no fuso local do colaborador.
+- **Tratamento de Throttling (`429`) e Indisponibilidade (`503`):** os helpers `isThrottlingOrUnavailableError` e `getFriendlyGraphErrorMessage` detectam HTTP `429`/`503` e extraem o cabeçalho `Retry-After` para exibir orientação amigável ao usuário — **sem executar retry automático em operações `POST`**, preservando a segurança transacional.
 - **Re-leitura de confirmação:** após `setCurrentLocation` e `POST /checkIns`, o serviço executa uma consulta `GET` autoritativa (com 1 retry após `1500 ms`) antes de exibir confirmação.
 - **Prevenção de Open Redirect:** o link opcional para o portal do Microsoft Places possui default seguro `https://places.cloud.microsoft`.
-- **Idempotência de deploy e sanitização de logs:** o módulo `PlacesDeploy.Common.psm1` remove recursivamente chaves sensíveis (`access_token`, `refresh_token`, `id_token`, `authorization`, `client_secret`, `password`, `credential`) e mascara tokens antes de gravar qualquer arquivo JSON em `logs/`.
+- **Idempotência de deploy e sanitização de logs:** `Remove-SensitiveFields` em `deploy/PlacesDeploy.Common.psm1` remove recursivamente chaves sensíveis (`access_token`, `refresh_token`, `id_token`, `authorization`, `client_secret`, `password`, `credential`) e **mascara tokens JWT brutos (`eyJ...`)** antes de gravar qualquer arquivo JSON em `logs/`.
 
 ---
 

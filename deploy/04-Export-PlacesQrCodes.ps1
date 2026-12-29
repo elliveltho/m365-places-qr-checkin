@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Exports Microsoft Places locations (buildings, floors, desks) and/or static
+    Exports Microsoft Places locations (buildings, floors, desks, rooms) and/or static
     places from configuration, then generates PNG/SVG QR Codes, a manifest, and
     printable A4 cards using tools/generate-qr-codes.mjs.
 .DESCRIPTION
@@ -14,7 +14,7 @@
     pwsh -NoProfile -File .\deploy\04-Export-PlacesQrCodes.ps1 -StaticOnly -OutputDirectory .\assets\qr\custom
 #>
 
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$ConfigPath,
     [string]$OutputDirectory,
@@ -43,6 +43,7 @@ $report = [ordered]@{
         floors    = 0
         sections  = 0
         desks     = 0
+        rooms     = 0
     }
     counts          = [ordered]@{
         discoveredIncluded = 0
@@ -248,7 +249,7 @@ function Resolve-PlaceHierarchy {
             }
         }
     }
-    elseif ($ItemType -eq 'desk') {
+    elseif ($ItemType -in @('desk', 'room')) {
         $visited = New-Object 'System.Collections.Generic.HashSet[string]'
         $cursor = $parentId
         while ($cursor -and $visited.Add($cursor)) {
@@ -274,6 +275,9 @@ function Resolve-PlaceHierarchy {
             else {
                 break
             }
+        }
+        if ([string]::IsNullOrWhiteSpace($buildingName) -and $Item.ContainsKey('building') -and ($Item['building'] -is [string]) -and -not [string]::IsNullOrWhiteSpace($Item['building'])) {
+            $buildingName = $Item['building'].Trim()
         }
     }
 
@@ -310,6 +314,7 @@ try {
     $includeBuildings = Test-BooleanConfig -Value (Get-ConfigValue -Config $qrCfg -Name 'includeBuildings' -Default $true) -Default $true
     $includeFloors = Test-BooleanConfig -Value (Get-ConfigValue -Config $qrCfg -Name 'includeFloors' -Default $true) -Default $true
     $includeDesks = Test-BooleanConfig -Value (Get-ConfigValue -Config $qrCfg -Name 'includeDesks' -Default $true) -Default $true
+    $includeRooms = Test-BooleanConfig -Value (Get-ConfigValue -Config $qrCfg -Name 'includeRooms' -Default $true) -Default $true
 
     $resolvedOutDir = if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
         if ([System.IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory } else { Join-Path -Path $projectRoot -ChildPath $OutputDirectory }
@@ -322,6 +327,41 @@ try {
 
     $seenPlaceIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $exportItems = New-Object 'System.Collections.Generic.List[object]'
+
+    if ($WhatIfPreference) {
+        $plannedGraph = New-Object 'System.Collections.Generic.List[string]'
+        if (-not $StaticOnly -and $autoDiscover) {
+            if ($includeBuildings) { $plannedGraph.Add('building (/v1.0/places/microsoft.graph.building)') }
+            if ($includeFloors)    { $plannedGraph.Add('floor (/v1.0/places/microsoft.graph.floor)') }
+            if ($includeDesks)     { $plannedGraph.Add('desk (/v1.0/places/microsoft.graph.desk)') }
+            if ($includeRooms)     { $plannedGraph.Add('room (/v1.0/places/microsoft.graph.room)') }
+        }
+
+        $previewSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $previewStaticCount = 0
+        foreach ($sp in @(Get-ConfigValue -Config $qrCfg -Name 'staticPlaces' -Default @())) {
+            if ($null -eq $sp) { continue }
+            $rawId = [string](Get-ConfigValue -Config $sp -Name 'placeId' -Default '')
+            $parsedGuid = [guid]::Empty
+            if ([guid]::TryParse($rawId, [ref]$parsedGuid) -and $parsedGuid -ne [guid]::Empty) {
+                if ($previewSeen.Add($parsedGuid.ToString().ToLowerInvariant())) {
+                    $previewStaticCount++
+                }
+            }
+        }
+
+        $graphDesc = if ($plannedGraph.Count -gt 0) { $plannedGraph.ToArray() -join ', ' } else { 'desabilitada (-StaticOnly ou autoDiscoverFromGraph=false)' }
+        Write-Host "[04 | QR Export] [WhatIf] Pagina alvo: $targetPage" -ForegroundColor Yellow
+        Write-Host "[04 | QR Export] [WhatIf] Diretorio de saida: $resolvedOutDir" -ForegroundColor Yellow
+        Write-Host "[04 | QR Export] [WhatIf] Descoberta Microsoft Graph (nao conectada): $graphDesc" -ForegroundColor Yellow
+        Write-Host "[04 | QR Export] [WhatIf] staticPlaces validos previstos: $previewStaticCount" -ForegroundColor Yellow
+        Write-Host '[04 | QR Export] [WhatIf] Nenhum arquivo PNG/SVG, manifesto ou cartaz HTML sera gravado.' -ForegroundColor Yellow
+
+        $report.counts.staticIncluded = $previewStaticCount
+        $report.warnings.Add('Execucao em modo -WhatIf: conexao ao Microsoft Graph e gravacao de arquivos QR/manifesto ignoradas.')
+        $report.success = $true
+        return
+    }
 
     # Step 3: Auto-discover from Microsoft Graph if enabled and not -StaticOnly.
     if (-not $StaticOnly -and $autoDiscover) {
@@ -347,13 +387,15 @@ try {
         $floors    = Get-GraphPlacesPaged -Uri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.floor' -Label 'floor'
         $sections  = Get-GraphPlacesPaged -Uri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.section' -Label 'section'
         $desks     = Get-GraphPlacesPaged -Uri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.desk' -Label 'desk'
+        $rooms     = Get-GraphPlacesPaged -Uri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.room' -Label 'room'
 
         $report.graphDiscovery.buildings = $buildings.Count
         $report.graphDiscovery.floors = $floors.Count
         $report.graphDiscovery.sections = $sections.Count
         $report.graphDiscovery.desks = $desks.Count
+        $report.graphDiscovery.rooms = $rooms.Count
 
-        Write-Host "[04 | QR Export] Places encontrados -> buildings: $($buildings.Count), floors: $($floors.Count), sections: $($sections.Count), desks: $($desks.Count)" -ForegroundColor Gray
+        Write-Host "[04 | QR Export] Places encontrados -> buildings: $($buildings.Count), floors: $($floors.Count), sections: $($sections.Count), desks: $($desks.Count), rooms: $($rooms.Count)" -ForegroundColor Gray
 
         Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
         $graphConnected = $false
@@ -375,7 +417,8 @@ try {
         $candidateGroups = @(
             @{ Enabled = $includeBuildings; Type = 'building'; Items = $buildings },
             @{ Enabled = $includeFloors;    Type = 'floor';    Items = $floors },
-            @{ Enabled = $includeDesks;     Type = 'desk';     Items = $desks }
+            @{ Enabled = $includeDesks;     Type = 'desk';     Items = $desks },
+            @{ Enabled = $includeRooms;     Type = 'room';     Items = $rooms }
         )
 
         foreach ($group in $candidateGroups) {
@@ -473,6 +516,12 @@ try {
     $generatorScript = Join-Path -Path $projectRoot -ChildPath 'tools\generate-qr-codes.mjs'
     if (-not (Test-Path -LiteralPath $generatorScript -PathType Leaf)) {
         throw "Script gerador de QR Codes nao encontrado: $generatorScript"
+    }
+
+    if (-not $PSCmdlet.ShouldProcess($resolvedOutDir, "Gerar QR Codes PNG/SVG, manifesto e cartazes A4 para $($exportItems.Count) local(is)")) {
+        $report.warnings.Add('Geracao de QR Codes ignorada por confirmacao/ShouldProcess.')
+        $report.success = $true
+        return
     }
 
     $tempInputJson = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("places-qr-input-" + [guid]::NewGuid().ToString('N') + '.json')

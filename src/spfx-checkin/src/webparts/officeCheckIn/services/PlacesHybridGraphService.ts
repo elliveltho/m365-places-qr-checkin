@@ -160,6 +160,7 @@ interface IGraphPlaceResponse {
   mailboxDetails?: {
     emailAddress?: string;
   };
+  emailAddress?: string;
 }
 
 interface IOccurrencesViewResponse {
@@ -193,8 +194,28 @@ interface IGraphErrorInfo {
 const UUID_REGEX: RegExp = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID: string = '00000000-0000-0000-0000-000000000000';
 const TIMEZONE_OFFSET_REGEX: RegExp = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const NON_UTC_OFFSET_REGEX: RegExp = /[+-]\d{2}:?\d{2}$/;
+const ZERO_OFFSET_REGEX: RegExp = /[+-]00:?00$/;
+const DATE_ONLY_REGEX: RegExp = /^\d{4}-\d{2}-\d{2}$/;
+const FRACTIONAL_SECONDS_REGEX: RegExp = /(\.\d{3})\d+/;
 const LICENSING_ERROR_REGEX: RegExp =
   /(mtss|teams\s+shared\s+space|shared\s+spaces?\s+license|license|licen[cç]a|entitlement|\bsku\b|plan\s+required|missing\s+license)/i;
+
+const UTC_TIMEZONE_NAMES: ReadonlyArray<string> = [
+  '',
+  'utc',
+  'etc/utc',
+  'gmt',
+  'greenwich standard time',
+  'coordinated universal time'
+];
+
+const THROTTLING_OR_UNAVAILABLE_CODES: ReadonlyArray<string> = [
+  'activitylimitreached',
+  'throttledrequest',
+  'toomanyrequests',
+  'serviceunavailable'
+];
 
 const QUERY_PARAM_PRIORITY: ReadonlyArray<{ key: string; canonical: string }> = [
   { key: 'placeid', canonical: 'placeId' },
@@ -317,6 +338,38 @@ function extractErrorInfo(err: unknown): IGraphErrorInfo {
   };
 }
 
+function isUtcTimeZoneName(timeZone: string | undefined): boolean {
+  const normalized = typeof timeZone === 'string' ? timeZone.trim().toLowerCase() : '';
+  return UTC_TIMEZONE_NAMES.indexOf(normalized) >= 0;
+}
+
+function isUtcMidnight(date: Date): boolean {
+  return (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0
+  );
+}
+
+function toLocalMidnightFromUtcDate(date: Date): Date {
+  return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 0, 0, 0, 0);
+}
+
+function isUtcFloatingAllDayDate(
+  dt: IGraphDateTimeTimeZone | undefined,
+  parsed: Date
+): boolean {
+  if (!dt || !isUtcMidnight(parsed)) {
+    return false;
+  }
+  const raw = typeof dt.dateTime === 'string' ? dt.dateTime.trim() : '';
+  if (NON_UTC_OFFSET_REGEX.test(raw) && !ZERO_OFFSET_REGEX.test(raw)) {
+    return false;
+  }
+  return isUtcTimeZoneName(dt.timeZone);
+}
+
 function isNotFoundError(err: unknown): boolean {
   const info = extractErrorInfo(err);
   if (info.statusCode === 404) {
@@ -327,6 +380,87 @@ function isNotFoundError(err: unknown): boolean {
     return NOT_FOUND_CODES.indexOf(normalizedCode) >= 0;
   }
   return false;
+}
+
+function parseRetryAfterValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && isFinite(raw) && raw > 0) {
+    return Math.ceil(raw);
+  }
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return seconds > 0 ? seconds : undefined;
+  }
+  const targetMs = Date.parse(trimmed);
+  if (isNaN(targetMs)) {
+    return undefined;
+  }
+  const deltaSeconds = Math.ceil((targetMs - Date.now()) / 1000);
+  return deltaSeconds > 0 ? deltaSeconds : undefined;
+}
+
+function extractRetryAfterSeconds(err: unknown): number | undefined {
+  if (!isRecord(err)) {
+    return undefined;
+  }
+
+  const direct = parseRetryAfterValue(err.retryAfter);
+  if (direct !== undefined) {
+    return direct;
+  }
+
+  const headers = err.headers;
+  if (isRecord(headers)) {
+    const getFn = headers.get;
+    if (typeof getFn === 'function') {
+      const headerValue = (getFn as (name: string) => unknown).call(headers, 'Retry-After');
+      const parsedFromFn = parseRetryAfterValue(headerValue);
+      if (parsedFromFn !== undefined) {
+        return parsedFromFn;
+      }
+    }
+
+    const keys = Object.keys(headers);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === 'retry-after') {
+        const parsedFromObj = parseRetryAfterValue(headers[keys[i]]);
+        if (parsedFromObj !== undefined) {
+          return parsedFromObj;
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function enrichTransientGraphError(err: unknown): unknown {
+  if (!isThrottlingOrUnavailableError(err)) {
+    return err;
+  }
+  const info = extractErrorInfo(err);
+  const retryAfterSeconds = extractRetryAfterSeconds(err);
+  const enriched = new Error(getFriendlyGraphErrorMessage(err)) as Error & {
+    statusCode?: number;
+    code?: string;
+    retryAfterSeconds?: number;
+  };
+  if (info.statusCode !== undefined) {
+    enriched.statusCode = info.statusCode;
+  }
+  if (info.code) {
+    enriched.code = info.code;
+  }
+  if (retryAfterSeconds !== undefined) {
+    enriched.retryAfterSeconds = retryAfterSeconds;
+  }
+  return enriched;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -468,15 +602,23 @@ export function parseGraphUtcDate(dt: IGraphDateTimeTimeZone | undefined): Date 
   if (!dt || typeof dt.dateTime !== 'string') {
     return undefined;
   }
-  const raw = dt.dateTime.trim();
-  if (!raw) {
+  const trimmed = dt.dateTime.trim();
+  if (!trimmed) {
     return undefined;
   }
 
-  const tz = typeof dt.timeZone === 'string' ? dt.timeZone.trim().toLowerCase() : '';
+  const raw = trimmed.replace(FRACTIONAL_SECONDS_REGEX, '$1');
   const hasOffset = TIMEZONE_OFFSET_REGEX.test(raw);
-  const isUtcZone = !tz || tz === 'utc' || tz === 'etc/utc' || tz === 'coordinated universal time';
-  const normalized = !hasOffset && isUtcZone ? `${raw}Z` : raw;
+  const isUtcZone = isUtcTimeZoneName(dt.timeZone);
+
+  let normalized: string;
+  if (DATE_ONLY_REGEX.test(raw)) {
+    normalized = isUtcZone ? `${raw}T00:00:00Z` : `${raw}T00:00:00`;
+  } else if (!hasOffset && isUtcZone) {
+    normalized = `${raw}Z`;
+  } else {
+    normalized = raw;
+  }
 
   const parsed = new Date(normalized);
   if (isNaN(parsed.getTime())) {
@@ -517,9 +659,28 @@ export function matchDeskReservation(
       continue;
     }
 
-    const startDate = parseGraphUtcDate(event.start);
-    const endDate = parseGraphUtcDate(event.end);
-    if (!startDate || !endDate || endDate.getTime() < startDate.getTime()) {
+    const rawStartDate = parseGraphUtcDate(event.start);
+    const rawEndDate = parseGraphUtcDate(event.end);
+    if (!rawStartDate || !rawEndDate) {
+      continue;
+    }
+
+    const isAllDay = event.isAllDay === true;
+    let startDate = rawStartDate;
+    let endDate = rawEndDate;
+
+    if (
+      isAllDay &&
+      isUtcFloatingAllDayDate(event.start, rawStartDate) &&
+      isUtcFloatingAllDayDate(event.end, rawEndDate)
+    ) {
+      startDate = toLocalMidnightFromUtcDate(rawStartDate);
+      endDate = toLocalMidnightFromUtcDate(rawEndDate);
+    }
+
+    const startMs = startDate.getTime();
+    const endMs = endDate.getTime();
+    if (isAllDay ? endMs <= startMs : endMs < startMs) {
       continue;
     }
 
@@ -559,10 +720,11 @@ export function matchDeskReservation(
       resourceResponse: matchedAttendee ? attendeeResponse || 'none' : 'unknown'
     };
 
-    const startMs = startDate.getTime();
-    const endMs = endDate.getTime();
+    const isWithinWindow = isAllDay
+      ? startMs <= nowMs && nowMs < endMs
+      : startMs <= nowMs && nowMs <= endMs;
 
-    if (startMs <= nowMs && nowMs <= endMs) {
+    if (isWithinWindow) {
       const isAccepted =
         attendeeResponse === 'accepted' || (!matchedAttendee && locationMatch.matchedLocationUri);
 
@@ -602,6 +764,54 @@ export function isLicensingError(err: unknown): boolean {
 }
 
 /**
+ * Detecta erros transitórios de limitação ou indisponibilidade do Microsoft Graph (429 / 503).
+ */
+export function isThrottlingOrUnavailableError(err: unknown): boolean {
+  const info = extractErrorInfo(err);
+  if (info.statusCode === 429 || info.statusCode === 503) {
+    return true;
+  }
+  if (info.code) {
+    const normalizedCode = info.code.trim().toLowerCase();
+    return THROTTLING_OR_UNAVAILABLE_CODES.indexOf(normalizedCode) >= 0;
+  }
+  return false;
+}
+
+/**
+ * Produz mensagem amigável para erros do Microsoft Graph, enriquecendo 429/503 com Retry-After quando disponível.
+ */
+export function getFriendlyGraphErrorMessage(err: unknown, fallbackMessage?: string): string {
+  const info = extractErrorInfo(err);
+  const normalizedCode = (info.code || '').trim().toLowerCase();
+  const isThrottling =
+    info.statusCode === 429 ||
+    normalizedCode === 'activitylimitreached' ||
+    normalizedCode === 'throttledrequest' ||
+    normalizedCode === 'toomanyrequests';
+  const isUnavailable = info.statusCode === 503 || normalizedCode === 'serviceunavailable';
+
+  if (isThrottling || isUnavailable) {
+    const retryAfterSeconds = extractRetryAfterSeconds(err);
+    const waitHint =
+      retryAfterSeconds !== undefined
+        ? `Aguarde cerca de ${retryAfterSeconds} segundo(s) e tente novamente.`
+        : 'Aguarde alguns instantes e tente novamente.';
+
+    if (isThrottling) {
+      return `O Microsoft Graph limitou temporariamente as requisições (429). ${waitHint}`;
+    }
+    return `O serviço do Microsoft Graph está temporariamente indisponível (503). ${waitHint}`;
+  }
+
+  return (
+    info.message ||
+    fallbackMessage ||
+    'Ocorreu um erro ao comunicar com o Microsoft Graph.'
+  );
+}
+
+/**
  * Serviço híbrido Microsoft Graph v1.0 com allowlist fechada de 8 endpoints:
  * 1. GET  /me
  * 2. GET  /places/{placeId}
@@ -620,11 +830,16 @@ export class PlacesHybridGraphService {
   }
 
   public async getMe(): Promise<IGraphUserProfile> {
-    const resp = (await this._client
-      .api('/me')
-      .version('v1.0')
-      .select('id,displayName,userPrincipalName,mail')
-      .get()) as IGraphUserProfile;
+    let resp: IGraphUserProfile;
+    try {
+      resp = (await this._client
+        .api('/me')
+        .version('v1.0')
+        .select('id,displayName,userPrincipalName,mail')
+        .get()) as IGraphUserProfile;
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     return {
       id: resp.id,
@@ -640,16 +855,31 @@ export class PlacesHybridGraphService {
       throw new Error('Identificador do local inválido (formato UUID esperado).');
     }
 
-    const place = (await this._client
-      .api(`/places/${placeId}`)
-      .version('v1.0')
-      .get()) as IGraphPlaceResponse;
+    let place: IGraphPlaceResponse;
+    try {
+      place = (await this._client
+        .api(`/places/${placeId}`)
+        .version('v1.0')
+        .get()) as IGraphPlaceResponse;
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
+
+    if (typeof place !== 'object' || place === null) {
+      throw new Error('O Microsoft Graph retornou uma resposta inválida ao consultar o local.');
+    }
 
     const odataType = (place['@odata.type'] || '').trim().toLowerCase();
     const resolvedId = (place.placeId || place.id || placeId).trim().toLowerCase();
     const displayName = (place.displayName || '').trim() || 'Local sem nome cadastrado';
     const placeModeType = place.mode?.['@odata.type']?.trim();
-    const deskMailbox = (place.mailboxDetails?.emailAddress || '').trim() || undefined;
+    const mailboxFromDetails =
+      typeof place.mailboxDetails?.emailAddress === 'string'
+        ? place.mailboxDetails.emailAddress.trim()
+        : '';
+    const mailboxFromRoot =
+      typeof place.emailAddress === 'string' ? place.emailAddress.trim() : '';
+    const deskMailbox = mailboxFromDetails || mailboxFromRoot || undefined;
 
     if (odataType === '#microsoft.graph.building') {
       if (!isValidPlaceId(resolvedId)) {
@@ -710,7 +940,7 @@ export class PlacesHybridGraphService {
       addressText: formatAddress(place.address)
     };
 
-    await this._populateAncestors(context, place.parentId, placeId);
+    await this._populateAncestors(context, place.parentId, placeId, resolvedId);
     return context;
   }
 
@@ -761,14 +991,18 @@ export class PlacesHybridGraphService {
       throw new Error('PlaceId do prédio inválido para registro de localização.');
     }
 
-    await this._client
-      .api('/me/settings/workHoursAndLocations/occurrences/setCurrentLocation')
-      .version('v1.0')
-      .post({
-        workLocationType: 'office',
-        placeId: cleanId,
-        updateScope: 'currentDay'
-      });
+    try {
+      await this._client
+        .api('/me/settings/workHoursAndLocations/occurrences/setCurrentLocation')
+        .version('v1.0')
+        .post({
+          workLocationType: 'office',
+          placeId: cleanId,
+          updateScope: 'currentDay'
+        });
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     const firstEvaluation = await this.evaluateWorkLocationState(cleanId, now);
     if (firstEvaluation.isCheckedInAtTarget) {
@@ -801,17 +1035,22 @@ export class PlacesHybridGraphService {
       throw new Error('A mesa ou sala informada não possui caixa de correio configurada no Microsoft Places.');
     }
 
-    const calendarResponse = (await this._client
-      .api('/me/calendarView')
-      .version('v1.0')
-      .header('Prefer', 'outlook.timezone="UTC"')
-      .query({
-        startDateTime: startUtc,
-        endDateTime: endUtc
-      })
-      .select(CALENDAR_VIEW_SELECT)
-      .top(50)
-      .get()) as ICalendarViewResponse;
+    let calendarResponse: ICalendarViewResponse;
+    try {
+      calendarResponse = (await this._client
+        .api('/me/calendarView')
+        .version('v1.0')
+        .header('Prefer', 'outlook.timezone="UTC"')
+        .query({
+          startDateTime: startUtc,
+          endDateTime: endUtc
+        })
+        .select(CALENDAR_VIEW_SELECT)
+        .top(50)
+        .get()) as ICalendarViewResponse;
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     const events = Array.isArray(calendarResponse?.value) ? calendarResponse.value : [];
     const match = matchDeskReservation(events, deskMailbox, now);
@@ -905,14 +1144,18 @@ export class PlacesHybridGraphService {
       );
     }
 
-    await this._client
-      .api(`/places/${deskPlaceId}/checkIns`)
-      .version('v1.0')
-      .post({
-        '@odata.type': '#microsoft.graph.checkInClaim',
-        calendarEventId: targetICalUId,
-        checkInMethod: 'manual'
-      });
+    try {
+      await this._client
+        .api(`/places/${deskPlaceId}/checkIns`)
+        .version('v1.0')
+        .post({
+          '@odata.type': '#microsoft.graph.checkInClaim',
+          calendarEventId: targetICalUId,
+          checkInMethod: 'manual'
+        });
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     let claim = await this._getExistingCheckInClaim(deskPlaceId, targetICalUId);
     if (!claim) {
@@ -940,9 +1183,10 @@ export class PlacesHybridGraphService {
         const wlResult = await this.submitWorkLocationCheckIn(place.buildingPlaceId, now);
         officeLocationUpdated = wlResult.isCheckedInAtTarget;
       } catch (err) {
-        const info = extractErrorInfo(err);
-        officeLocationError =
-          info.message || 'Não foi possível atualizar a localização de trabalho do dia.';
+        officeLocationError = getFriendlyGraphErrorMessage(
+          err,
+          'Não foi possível atualizar a localização de trabalho do dia.'
+        );
       }
     }
 
@@ -958,18 +1202,26 @@ export class PlacesHybridGraphService {
   private async _populateAncestors(
     context: IResolvedPlaceContext,
     initialParentId: string | undefined,
-    startPlaceId: string
+    startPlaceId: string,
+    resolvedPlaceId?: string
   ): Promise<void> {
-    const visited: Record<string, boolean> = {};
-    visited[startPlaceId] = true;
+    const visited = new Set<string>();
+    const normalizedStartId = (startPlaceId || '').trim().toLowerCase();
+    if (normalizedStartId) {
+      visited.add(normalizedStartId);
+    }
+    const normalizedResolvedId = (resolvedPlaceId || '').trim().toLowerCase();
+    if (normalizedResolvedId) {
+      visited.add(normalizedResolvedId);
+    }
 
     let currentParentId = (initialParentId || '').trim().toLowerCase();
 
     for (let depth = 0; depth < MAX_PARENT_TRAVERSAL_DEPTH; depth++) {
-      if (!isValidPlaceId(currentParentId) || visited[currentParentId]) {
+      if (!isValidPlaceId(currentParentId) || visited.has(currentParentId)) {
         return;
       }
-      visited[currentParentId] = true;
+      visited.add(currentParentId);
 
       let ancestor: IGraphPlaceResponse;
       try {
@@ -979,6 +1231,19 @@ export class PlacesHybridGraphService {
           .get()) as IGraphPlaceResponse;
       } catch {
         return;
+      }
+
+      if (typeof ancestor !== 'object' || ancestor === null) {
+        return;
+      }
+
+      const ancestorCanonicalId = (ancestor.placeId || '').trim().toLowerCase();
+      const ancestorRawId = (ancestor.id || '').trim().toLowerCase();
+      if (ancestorCanonicalId) {
+        visited.add(ancestorCanonicalId);
+      }
+      if (ancestorRawId) {
+        visited.add(ancestorRawId);
       }
 
       const ancestorType = (ancestor['@odata.type'] || '').trim().toLowerCase();
@@ -1023,10 +1288,15 @@ export class PlacesHybridGraphService {
   }> {
     const { localDate, startUtc, endUtc } = getTodayUtcRange(now);
     const path = `/me/settings/workHoursAndLocations/occurrencesView(startDateTime='${startUtc}',endDateTime='${endUtc}')`;
-    const resp = (await this._client
-      .api(path)
-      .version('v1.0')
-      .get()) as IOccurrencesViewResponse;
+    let resp: IOccurrencesViewResponse;
+    try {
+      resp = (await this._client
+        .api(path)
+        .version('v1.0')
+        .get()) as IOccurrencesViewResponse;
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     const items = Array.isArray(resp?.value) ? resp.value : [];
     return { localDate, startUtc, endUtc, items };
@@ -1052,7 +1322,11 @@ export class PlacesHybridGraphService {
     deskPlaceId: string,
     iCalUId: string
   ): Promise<ICheckInClaim | undefined> {
-    const encodedId = encodeURIComponent(iCalUId);
+    const cleanICalUId = (iCalUId || '').trim();
+    if (!cleanICalUId) {
+      throw new Error('Identificador da reserva (iCalUId) inválido para consulta de check-in.');
+    }
+    const encodedId = encodeURIComponent(cleanICalUId);
     try {
       const resp = (await this._client
         .api(`/places/${deskPlaceId}/checkIns/${encodedId}`)
@@ -1060,7 +1334,7 @@ export class PlacesHybridGraphService {
         .get()) as IGraphCheckInClaimResponse;
 
       return {
-        calendarEventId: (resp?.calendarEventId || iCalUId).trim(),
+        calendarEventId: (resp?.calendarEventId || cleanICalUId).trim(),
         createdDateTime: resp?.createdDateTime,
         checkInMethod: resp?.checkInMethod
       };
@@ -1068,27 +1342,32 @@ export class PlacesHybridGraphService {
       if (isNotFoundError(err)) {
         return undefined;
       }
-      throw err;
+      throw enrichTransientGraphError(err);
     }
   }
 
   private async _getDeskAvailabilityView(deskMailbox: string, now: Date): Promise<string> {
     const endTime = new Date(now.getTime() + SCHEDULE_WINDOW_MS);
-    const resp = (await this._client
-      .api('/me/calendar/getSchedule')
-      .version('v1.0')
-      .post({
-        schedules: [deskMailbox],
-        startTime: {
-          dateTime: toGraphDateTimeUtc(now),
-          timeZone: 'UTC'
-        },
-        endTime: {
-          dateTime: toGraphDateTimeUtc(endTime),
-          timeZone: 'UTC'
-        },
-        availabilityViewInterval: 30
-      })) as IGetScheduleResponse;
+    let resp: IGetScheduleResponse;
+    try {
+      resp = (await this._client
+        .api('/me/calendar/getSchedule')
+        .version('v1.0')
+        .post({
+          schedules: [deskMailbox],
+          startTime: {
+            dateTime: toGraphDateTimeUtc(now),
+            timeZone: 'UTC'
+          },
+          endTime: {
+            dateTime: toGraphDateTimeUtc(endTime),
+            timeZone: 'UTC'
+          },
+          availabilityViewInterval: 30
+        })) as IGetScheduleResponse;
+    } catch (err) {
+      throw enrichTransientGraphError(err);
+    }
 
     const first = Array.isArray(resp?.value) && resp.value.length > 0 ? resp.value[0] : undefined;
     return typeof first?.availabilityView === 'string' ? first.availabilityView.trim() : '';

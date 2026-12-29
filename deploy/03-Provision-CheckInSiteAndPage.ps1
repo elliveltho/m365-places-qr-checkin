@@ -231,6 +231,23 @@ try {
 
     Write-Host "[03 | Site & Page] Alvo: $targetSiteUrl | Pagina: $pageFileName | LCID: $effectiveLcid" -ForegroundColor Cyan
 
+    if ($WhatIfPreference) {
+        $whatIfClaim = "c:0-.f|rolemanager|spo-grid-all-users/$($cfg.tenantId)"
+        Write-Host "[03 | Site & Page] [WhatIf] Conexao interativa ao SharePoint Admin Center ($($cfg.spoAdminUrl)) e ao site ($targetSiteUrl) ignorada." -ForegroundColor Yellow
+        [void]$PSCmdlet.ShouldProcess($targetSiteUrl, "Garantir Communication Site '$effectiveSiteTitle' (LCID $effectiveLcid)")
+        if ($grantAllInternal) {
+            [void]$PSCmdlet.ShouldProcess($targetSiteUrl, "Conceder leitura para usuarios internos ($whatIfClaim)")
+        }
+        [void]$PSCmdlet.ShouldProcess($pageFileName, "Garantir pagina moderna '$effectiveSiteTitle' (preferencia SingleWebPartAppPage, fallback Article)")
+        [void]$PSCmdlet.ShouldProcess($webPartId, "Verificar disponibilidade do componente SPFx (solucao $solutionId) e adicionar/atualizar propriedades via -PropertiesJson")
+        [void]$PSCmdlet.ShouldProcess($pageFileName, "Publicar pagina '$effectiveSiteTitle' (Set-PnPPage -Title -Publish)")
+        $report.page.webPartAction = 'whatif-skipped'
+        $report.finalPageUrl = "$targetSiteUrl/SitePages/$pageFileName"
+        $report.warnings.Add('Execucao em modo -WhatIf: nenhuma conexao ou alteracao no SharePoint Online foi realizada.')
+        $report.success = $true
+        return
+    }
+
     # Import ONLY PnP.PowerShell in this process.
     Import-SmartModule -Name 'PnP.PowerShell'
 
@@ -404,6 +421,7 @@ try {
     $compIntervalSec = 10
     $compElapsedSec = 0
     $compFound = $false
+    $matchedComponent = $null
 
     while ($compElapsedSec -le $maxCompWaitSec) {
         $report.component.pollAttempts++
@@ -426,8 +444,10 @@ try {
                     (([string]$_.ProductId).Trim().Trim('{}') -ieq $solutionId)
                 } | Select-Object -First 1
                 $installTargetId = if ($tenantApp -and $tenantApp.Id) { [string]$tenantApp.Id } else { $solutionId }
-                Write-Host "[03 | Site & Page] Componente nao listado na 1a tentativa; tentando Install-PnPApp ($installTargetId)..." -ForegroundColor Yellow
-                Install-PnPApp -Identity $installTargetId -Scope Tenant -ErrorAction SilentlyContinue | Out-Null
+                if ($PSCmdlet.ShouldProcess($installTargetId, "Instalar app SPFx no site '$targetSiteUrl'")) {
+                    Write-Host "[03 | Site & Page] Componente nao listado na 1a tentativa; tentando Install-PnPApp ($installTargetId)..." -ForegroundColor Yellow
+                    Install-PnPApp -Identity $installTargetId -Scope Tenant -ErrorAction SilentlyContinue | Out-Null
+                }
             }
             catch {
                 $installWarn = "Install-PnPApp retornou aviso: $($_.Exception.Message)"
@@ -453,8 +473,13 @@ try {
     $page = Get-PnPPage -Identity $pageFileName -ErrorAction Stop
     $normalizedWpId = $webPartId.Trim().Trim('{}')
     $existingWp = @($page.Controls) | Where-Object {
-        (([string]$_.WebPartId).Trim().Trim('{}') -ieq $normalizedWpId) -or
-        (([string]$_.ControlId).Trim().Trim('{}') -ieq $normalizedWpId)
+        $ctrl = $_
+        $wpIdVal = if ($ctrl.PSObject.Properties['WebPartId']) { [string]$ctrl.WebPartId } else { '' }
+        $ctrlIdVal = if ($ctrl.PSObject.Properties['ControlId']) { [string]$ctrl.ControlId } else { '' }
+        $compIdVal = if ($ctrl.PSObject.Properties['ClientSideComponentId']) { [string]$ctrl.ClientSideComponentId } else { '' }
+        ($wpIdVal.Trim().Trim('{}') -ieq $normalizedWpId) -or
+        ($ctrlIdVal.Trim().Trim('{}') -ieq $normalizedWpId) -or
+        ($compIdVal.Trim().Trim('{}') -ieq $normalizedWpId)
     } | Select-Object -First 1
 
     $propsTable = @{
@@ -505,33 +530,95 @@ try {
         }
     }
     else {
-        if (-not [string]::IsNullOrWhiteSpace($effectiveDefaultPlaceId)) {
-            if ($PSCmdlet.ShouldProcess($pageFileName, "Atualizar propriedades da web part existente ($($existingWp.InstanceId))")) {
+        # Merge existing PropertiesJson so other SPFx properties are preserved during idempotent re-runs.
+        $mergedProps = [ordered]@{}
+        $existingPropsRaw = if ($existingWp.PSObject.Properties['PropertiesJson']) { [string]$existingWp.PropertiesJson } else { '' }
+        if (-not [string]::IsNullOrWhiteSpace($existingPropsRaw)) {
+            try {
+                $parsedExisting = $existingPropsRaw | ConvertFrom-Json -ErrorAction Stop
+                if ($parsedExisting -is [pscustomobject]) {
+                    foreach ($p in $parsedExisting.PSObject.Properties) {
+                        $mergedProps[[string]$p.Name] = $p.Value
+                    }
+                }
+            }
+            catch {
+                $parseWarn = "Nao foi possivel interpretar PropertiesJson existente da web part; gravando propriedades canonicas."
+                $report.warnings.Add($parseWarn)
+                Write-Warning $parseWarn
+            }
+        }
+
+        $currentDefaultPlaceId = if ($mergedProps.Contains('defaultPlaceId')) { [string]$mergedProps['defaultPlaceId'] } else { '' }
+        $currentPortalUrl = if ($mergedProps.Contains('placesPortalUrl')) { [string]$mergedProps['placesPortalUrl'] } else { '' }
+
+        $needsUpdate = $false
+        if (-not [string]::IsNullOrWhiteSpace($effectiveDefaultPlaceId) -and ($currentDefaultPlaceId -ine $effectiveDefaultPlaceId)) {
+            $mergedProps['defaultPlaceId'] = $effectiveDefaultPlaceId
+            $needsUpdate = $true
+        }
+        elseif (-not $mergedProps.Contains('defaultPlaceId') -and -not [string]::IsNullOrWhiteSpace($effectiveDefaultPlaceId)) {
+            $mergedProps['defaultPlaceId'] = $effectiveDefaultPlaceId
+            $needsUpdate = $true
+        }
+
+        if ($currentPortalUrl -ine $placesPortalUrl) {
+            $mergedProps['placesPortalUrl'] = $placesPortalUrl
+            $needsUpdate = $true
+        }
+
+        $wpIdentity = if ($existingWp.PSObject.Properties['InstanceId'] -and -not [string]::IsNullOrWhiteSpace([string]$existingWp.InstanceId)) {
+            [string]$existingWp.InstanceId
+        }
+        elseif ($existingWp.PSObject.Properties['Title'] -and -not [string]::IsNullOrWhiteSpace([string]$existingWp.Title)) {
+            [string]$existingWp.Title
+        }
+        else {
+            throw "Web part existente ($webPartId) na pagina '$pageFileName' nao possui InstanceId nem Title para atualizacao."
+        }
+
+        if ($needsUpdate) {
+            $mergedPropsJson = $mergedProps | ConvertTo-Json -Compress -Depth 10
+            if ($PSCmdlet.ShouldProcess($pageFileName, "Atualizar propriedades da web part existente ($wpIdentity)")) {
+                # PnP.PowerShell 3.4.1 Set-PnPPageWebPart supports: -Page, -Identity, -PropertiesJson, -Title (internal only), -Connection.
+                # It does NOT support -WebPartProperties or -Publish; publishing happens below via Set-PnPPage -Publish.
                 $setWpCmd = Get-Command -Name 'Set-PnPPageWebPart' -ErrorAction Stop
                 $setParams = @{
                     Page        = $pageFileName
-                    Identity    = $existingWp.InstanceId
+                    Identity    = $wpIdentity
                     ErrorAction = 'Stop'
                 }
                 if ($setWpCmd.Parameters.ContainsKey('PropertiesJson')) {
-                    $setParams['PropertiesJson'] = $propsJson
+                    $setParams['PropertiesJson'] = $mergedPropsJson
                 }
                 elseif ($setWpCmd.Parameters.ContainsKey('WebPartProperties')) {
-                    $setParams['WebPartProperties'] = $propsTable
+                    $setParams['WebPartProperties'] = $mergedProps
+                }
+                else {
+                    throw 'Set-PnPPageWebPart nao expoe parametro PropertiesJson nem WebPartProperties nesta versao do PnP.PowerShell.'
                 }
                 Set-PnPPageWebPart @setParams | Out-Null
                 $report.page.webPartAction = 'updated'
-                Write-Host "[03 | Site & Page] Propriedades da web part atualizadas (defaultPlaceId=$effectiveDefaultPlaceId)." -ForegroundColor Green
+                $updatedPlaceDesc = if ($mergedProps.Contains('defaultPlaceId')) { [string]$mergedProps['defaultPlaceId'] } else { '' }
+                Write-Host "[03 | Site & Page] Propriedades da web part atualizadas (defaultPlaceId='$updatedPlaceDesc', placesPortalUrl='$placesPortalUrl')." -ForegroundColor Green
             }
         }
         else {
             $report.page.webPartAction = 'kept-existing'
-            Write-Host "[03 | Site & Page] Web part ja presente na pagina; mantendo propriedades existentes." -ForegroundColor Green
+            Write-Host "[03 | Site & Page] Web part ja presente na pagina com propriedades atualizadas; mantendo configuracao existente." -ForegroundColor Green
         }
     }
 
     if ($PSCmdlet.ShouldProcess($pageFileName, "Publicar pagina '$effectiveSiteTitle'")) {
-        Set-PnPPage -Identity $pageFileName -Title $effectiveSiteTitle -Publish -ErrorAction Stop | Out-Null
+        try {
+            Set-PnPPage -Identity $pageFileName -Title $effectiveSiteTitle -Publish -ErrorAction Stop | Out-Null
+        }
+        catch {
+            $titleWarn = "Set-PnPPage com -Title falhou ($($_.Exception.Message)); publicando pagina sem alterar titulo."
+            $report.warnings.Add($titleWarn)
+            Write-Warning $titleWarn
+            Set-PnPPage -Identity $pageFileName -Publish -ErrorAction Stop | Out-Null
+        }
         $report.page.published = $true
         Write-Host "[03 | Site & Page] Pagina publicada com sucesso." -ForegroundColor Green
     }

@@ -63,11 +63,17 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
 4. Para apenas verificar o ambiente (somente leitura) ou reverter com segurança:
 
 ```powershell
+# Simulação segura sem alterar o tenant (-WhatIf disponível em todos os scripts 01–05)
+pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 -ConfigPath .\config\deploy.local.json -WhatIf
+
 # Healthcheck read-only
 pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 -ConfigPath .\config\deploy.local.json -VerifyOnly
 
 # Reversão segura (mantém escopos compartilhados de outras soluções SPFx)
 pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 -ConfigPath .\config\deploy.local.json -Uninstall
+
+# Reversão removendo também o site permanentemente (-SkipRecycleBin exige -Uninstall -RemoveSite)
+pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 -ConfigPath .\config\deploy.local.json -Uninstall -RemoveSite -SkipRecycleBin
 ```
 
 > **Dica (WAM no Windows):** janelas de autenticação interativa (`Connect-MgGraph` / `Connect-PnPOnline`) podem abrir atrás do terminal. Verifique a barra de tarefas se parecer aguardando.
@@ -85,9 +91,9 @@ Todos os scripts vivem em `deploy/` e importam o módulo compartilhado `deploy/P
 | [`deploy/01-Test-PrerequisitesAndBootstrap.ps1`](deploy/01-Test-PrerequisitesAndBootstrap.ps1) | Valida pré-requisitos, descobre metadados do tenant e inventário do Places, e faz bootstrap opcional do App Registration PnP no Entra ID | Microsoft Graph + subprocesso isolado |
 | [`deploy/02-Deploy-SPFxPackageAndPermissions.ps1`](deploy/02-Deploy-SPFxPackageAndPermissions.ps1) | Valida/provisiona o Tenant App Catalog (`BaseTemplate -eq 330`), envia/publica `places-qr-checkin.sppkg` e aplica merge incremental em `oauth2PermissionGrants` | PnP (SPO) + subprocesso Graph isolado |
 | [`deploy/03-Provision-CheckInSiteAndPage.ps1`](deploy/03-Provision-CheckInSiteAndPage.ps1) | Cria/valida o Communication Site, concede leitura opcional aos usuários internos, instala o app e publica a página `SingleWebPartAppPage` | Somente `PnP.PowerShell` |
-| [`deploy/04-Export-PlacesQrCodes.ps1`](deploy/04-Export-PlacesQrCodes.ps1) | Descobre prédios/andares/mesas via Graph (ou usa `staticPlaces`) e gera PNG/SVG, manifesto e cartazes A4 via `tools/generate-qr-codes.mjs` | Somente `Microsoft.Graph.Authentication` |
-| [`deploy/05-Deploy-AllAndVerify.ps1`](deploy/05-Deploy-AllAndVerify.ps1) | Orquestrador mestre: executa `01` → `04` em subprocessos isolados, oferece `-VerifyOnly` (read-only) e `-Uninstall` (rollback seguro) | Subprocessos `pwsh` isolados |
-| [`deploy/PlacesDeploy.Common.psm1`](deploy/PlacesDeploy.Common.psm1) | Módulo auxiliar: resolução de módulos em pastas OneDrive (`Documents` / `Documentos`), validação/gravação de config, sanitização recursiva de logs e `Invoke-IsolatedPwshScript` | Sem dependência de rede |
+| [`deploy/04-Export-PlacesQrCodes.ps1`](deploy/04-Export-PlacesQrCodes.ps1) | Descobre prédios/andares/mesas/salas (`includeRooms: true`) via Graph (ou usa `staticPlaces`), suporta `-WhatIf` e gera PNG/SVG, manifesto e cartazes A4 via `tools/generate-qr-codes.mjs` | Somente `Microsoft.Graph.Authentication` |
+| [`deploy/05-Deploy-AllAndVerify.ps1`](deploy/05-Deploy-AllAndVerify.ps1) | Orquestrador mestre: executa `01` → `04` em subprocessos isolados, oferece `-WhatIf`, `-VerifyOnly` (read-only) e `-Uninstall` (com `-RemoveSite` / `-SkipRecycleBin`) | Subprocessos `pwsh` isolados |
+| [`deploy/PlacesDeploy.Common.psm1`](deploy/PlacesDeploy.Common.psm1) | Módulo auxiliar: resolução de módulos em pastas OneDrive (`Documents` / `Documentos`), validação/gravação de config, sanitização recursiva de logs (incluindo JWT `eyJ...`) e `Invoke-IsolatedPwshScript` com `| Out-Host` | Sem dependência de rede |
 
 ---
 
@@ -136,7 +142,7 @@ Exemplos prontos para visualização e impressão em [`assets/qr/examples/`](ass
 
 - Cartazes A4 prontos para impressão: [`assets/qr/examples/printable-cards.html`](assets/qr/examples/printable-cards.html)
 - Manifesto de exemplo: [`assets/qr/examples/qr-manifest.json`](assets/qr/examples/qr-manifest.json)
-- Exemplos visuais fictícios (`Contoso HQ`): prédio (`contoso-hq-building.png/.svg`), andar (`contoso-hq-floor-2.png/.svg`) e mesa (`contoso-hq-desk-2a-01.png/.svg`).
+- **4 exemplos públicos** (`Contoso HQ`) em [`assets/qr/examples/`](assets/qr/examples/): prédio (`contoso-hq-building.png/.svg`), andar (`contoso-hq-floor-2.png/.svg`), mesa (`contoso-hq-desk-2a-01.png/.svg`) e sala reservável (`contoso-hq-room-2b.png/.svg`, badge `SALA RESERVÁVEL / MEETING ROOM`).
 
 Para gerar seus próprios exemplos localmente ou a partir de um JSON customizado:
 
@@ -180,11 +186,13 @@ Identificadores públicos da solução:
 
 ## Qualidade, Testes e Status de Validação
 
-- **Testes unitários (Jest):** `26/26` aprovados em [`PlacesHybridGraphService.test.ts`](src/spfx-checkin/src/webparts/officeCheckIn/services/PlacesHybridGraphService.test.ts).
-- **Build SPFx 1.24.2:** `0` erros e `0` warnings, gerando `places-qr-checkin.sppkg` (`29.799 bytes`).
-- **Scripts PowerShell:** exatamente `5` scripts `.ps1` (`01`–`05`) + `1` módulo `.psm1`, todos com `0` erros de sintaxe AST.
-- **Segurança:** allowlist fechada de 8 endpoints Graph v1.0, zero auto-check-in, escape XSS com `escape` (`@microsoft/sp-lodash-subset`), sanitização recursiva de logs e proteção contra sobrescrita de permissões em `oauth2PermissionGrants`.
-- **Escopo validado em tenant real:** as etapas `01` (bootstrap), `02` (App Catalog, upload/publicação do `.sppkg` e merge incremental de `oauth2PermissionGrants`), `03` (Communication Site, leitura para usuários internos e página `SingleWebPartAppPage` publicada com a Web Part em ~21s em reexecução idempotente) e a geração de QR codes + cartazes A4 foram validadas em tenant real. As etapas `04` (descoberta Graph automática) e `05 -VerifyOnly` dependem de sessão interativa WAM/browser para concluir as chamadas de leitura no Microsoft Graph.
+- **Testes unitários (Jest):** `38/38` aprovados em [`PlacesHybridGraphService.test.ts`](src/spfx-checkin/src/webparts/officeCheckIn/services/PlacesHybridGraphService.test.ts) (incluindo salas `#microsoft.graph.room`, `isAllDay`, `YYYY-MM-DD`, frações de segundo de 7 dígitos, `iCalUId` com `+/=`, HTTP `429`/`503` com `Retry-After` e ciclos por alias).
+- **Build SPFx 1.24.2:** `0` erros e `0` warnings, gerando `places-qr-checkin.sppkg` (`31.876 bytes`).
+- **Scripts PowerShell:** exatamente `5` scripts `.ps1` (`01`–`05`, todos com suporte a `-WhatIf` via `[CmdletBinding(SupportsShouldProcess)]`) + `1` módulo `.psm1`, todos com `0` erros de sintaxe AST.
+- **Segurança:** allowlist fechada de 8 endpoints Graph v1.0, zero auto-check-in, bloqueio contra duplo clique concorrente (`_fetchInFlight` / `_submitting`), validação HTTPS sem credenciais embutidas, escape XSS com `escape` (`@microsoft/sp-lodash-subset`), sanitização recursiva de logs (incluindo redação de JWT `eyJ...`) e proteção contra sobrescrita de permissões em `oauth2PermissionGrants`.
+- **Status honesto de validação:**
+  - **Validados em tenant real / CLI:** etapas `01` (bootstrap), `02` (App Catalog, upload/publicação do `.sppkg` e merge incremental de `oauth2PermissionGrants`), `03` (Communication Site, leitura para usuários internos e página `SingleWebPartAppPage` publicada em ~21s em reexecução idempotente), `04` (descoberta incluindo `room` com `includeRooms: true` + geração de QR codes e cartazes A4) e guardrails de CLI/`-WhatIf`.
+  - **Validados via AST, testes unitários de helpers e `-WhatIf`:** `05 -VerifyOnly` (com o novo *fallback* multi-idioma para páginas `SingleWebPartAppPage` em `Site Pages` / `Páginas do Site`) e o ciclo destrutivo completo `05 -Uninstall -Force` (com matching por `UniqueId`/`ProductId`/`Title` e `-SkipRecycleBin` opcional) seguido de re-deploy limpo.
 
 ---
 

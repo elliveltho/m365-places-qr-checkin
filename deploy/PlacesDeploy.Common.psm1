@@ -73,7 +73,7 @@ function Get-CandidateModuleRoots {
         $sep = [System.IO.Path]::PathSeparator
         foreach ($entry in ($env:PSModulePath -split [regex]::Escape([string]$sep))) {
             if (-not [string]::IsNullOrWhiteSpace($entry)) {
-                $candidates.Add($entry.Trim())
+                $candidates.Add($entry.Trim().Trim('"'))
             }
         }
     }
@@ -102,7 +102,7 @@ function Get-CandidateModuleRoots {
     $result = New-Object 'System.Collections.Generic.List[string]'
     foreach ($path in $candidates) {
         if ([string]::IsNullOrWhiteSpace($path)) { continue }
-        $normalized = $path.TrimEnd('\', '/')
+        $normalized = $path.Trim().Trim('"').TrimEnd('\', '/')
         if ([string]::IsNullOrWhiteSpace($normalized)) { continue }
         if ($seen.Add($normalized) -and (Test-Path -LiteralPath $normalized -PathType Container)) {
             $result.Add($normalized)
@@ -165,7 +165,7 @@ function Resolve-SmartModulePath {
 
         $manifestName = "$Name.psd1"
 
-        $versionDirs = Get-ChildItem -LiteralPath $moduleDir -Directory -ErrorAction SilentlyContinue
+        $versionDirs = @(Get-ChildItem -LiteralPath $moduleDir -Directory -ErrorAction SilentlyContinue)
         foreach ($vDir in $versionDirs) {
             $candidateManifest = Join-Path -Path $vDir.FullName -ChildPath $manifestName
             if (-not (Test-Path -LiteralPath $candidateManifest -PathType Leaf)) {
@@ -474,7 +474,9 @@ function Remove-SensitiveFields {
         }
 
         if ($InputObject -is [string]) {
-            return ($InputObject -replace '(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*', '$1[REDACTED]')
+            $sanitized = $InputObject -replace '(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*', '$1[REDACTED]'
+            $sanitized = $sanitized -creplace 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}', '[REDACTED_JWT]'
+            return $sanitized
         }
 
         if ($InputObject -is [ValueType]) {
@@ -602,8 +604,15 @@ function Invoke-IsolatedPwshScript {
     try {
         if ($EnvironmentVariables) {
             foreach ($envKey in $EnvironmentVariables.Keys) {
-                $previousEnv[$envKey] = [Environment]::GetEnvironmentVariable([string]$envKey, 'Process')
-                [Environment]::SetEnvironmentVariable([string]$envKey, [string]$EnvironmentVariables[$envKey], 'Process')
+                $envName = [string]$envKey
+                $previousEnv[$envName] = [Environment]::GetEnvironmentVariable($envName, 'Process')
+                $envVal = $EnvironmentVariables[$envKey]
+                if ($null -eq $envVal) {
+                    [Environment]::SetEnvironmentVariable($envName, $null, 'Process')
+                }
+                else {
+                    [Environment]::SetEnvironmentVariable($envName, [string]$envVal, 'Process')
+                }
             }
         }
 
@@ -614,10 +623,15 @@ function Invoke-IsolatedPwshScript {
             if (-not (Test-Path -LiteralPath $File -PathType Leaf)) {
                 throw "Script para execucao isolada nao encontrado: $File"
             }
+            $resolvedFile = (Get-Item -LiteralPath $File -ErrorAction Stop).FullName
             $cliArgs.Add('-File')
-            $cliArgs.Add($File)
-            foreach ($arg in $Arguments) {
-                $cliArgs.Add($arg)
+            $cliArgs.Add($resolvedFile)
+            if ($Arguments) {
+                foreach ($arg in $Arguments) {
+                    if ($null -ne $arg) {
+                        $cliArgs.Add([string]$arg)
+                    }
+                }
             }
         }
         else {
@@ -637,12 +651,14 @@ function Invoke-IsolatedPwshScript {
             }
         }
 
+        $cliArgsArray = $cliArgs.ToArray()
         $output = $null
+        $global:LASTEXITCODE = 0
         if ($PassThruOutput) {
-            $output = & $pwshExe @cliArgs
+            $output = & $pwshExe @cliArgsArray
         }
         else {
-            & $pwshExe @cliArgs
+            & $pwshExe @cliArgsArray | Out-Host
         }
 
         $exitCode = $LASTEXITCODE

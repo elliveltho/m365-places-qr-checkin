@@ -18,6 +18,7 @@
     "includeBuildings": true,
     "includeFloors": true,
     "includeDesks": true,
+    "includeRooms": true,
     "outputDirectory": "assets/qr/generated",
     "staticPlaces": []
   }

@@ -55,6 +55,7 @@ $report = [ordered]@{
     }
     deployedApp        = [ordered]@{
         appId             = $null
+        productId         = $null
         title             = $null
         deployed          = $null
         appCatalogVersion = $null
@@ -233,9 +234,12 @@ try {
 
         Write-Host "[02 | SPFx] Enviando pacote: $resolvedPackagePath" -ForegroundColor Cyan
         $app = Add-PnPApp -Path $resolvedPackagePath -Scope Tenant -Overwrite -ErrorAction Stop
+        if ($null -eq $app -or [string]::IsNullOrWhiteSpace([string]$app.Id)) {
+            throw 'Add-PnPApp nao retornou o Id (UniqueId) do pacote no Tenant App Catalog.'
+        }
 
         Write-Host "[02 | SPFx] Publicando aplicativo (SkipFeatureDeployment): $($app.Id)" -ForegroundColor Cyan
-        Publish-PnPApp -Identity $app.Id -SkipFeatureDeployment -ErrorAction Stop
+        Publish-PnPApp -Identity $app.Id -SkipFeatureDeployment -Scope Tenant -ErrorAction Stop
 
         $appInfo = $app
         try {
@@ -246,11 +250,25 @@ try {
             # Fallback to Add-PnPApp object.
         }
 
+        $productIdValue = $null
+        if ($null -ne $appInfo -and $appInfo.PSObject.Properties['ProductId'] -and -not [string]::IsNullOrWhiteSpace([string]$appInfo.ProductId)) {
+            $productIdValue = ([string]$appInfo.ProductId).Trim().Trim('{}')
+        }
+        elseif ($null -ne $app -and $app.PSObject.Properties['ProductId'] -and -not [string]::IsNullOrWhiteSpace([string]$app.ProductId)) {
+            $productIdValue = ([string]$app.ProductId).Trim().Trim('{}')
+        }
+
         $report.deployedApp.appId = [string]$appInfo.Id
+        $report.deployedApp.productId = $productIdValue
         $report.deployedApp.title = [string]$appInfo.Title
         $report.deployedApp.deployed = $appInfo.Deployed
         $report.deployedApp.appCatalogVersion = [string]$appInfo.AppCatalogVersion
-        Write-Host "[02 | SPFx] Aplicativo publicado: $($report.deployedApp.title) | Id: $($report.deployedApp.appId) | Versao: $($report.deployedApp.appCatalogVersion) | Deployed: $($report.deployedApp.deployed)" -ForegroundColor Green
+        if ($appInfo.Deployed -eq $false) {
+            $deployWarn = "Aplicativo '$($report.deployedApp.title)' ($($report.deployedApp.appId)) retornou Deployed=False apos Publish-PnPApp."
+            $report.warnings.Add($deployWarn)
+            Write-Warning $deployWarn
+        }
+        Write-Host "[02 | SPFx] Aplicativo publicado: $($report.deployedApp.title) | Id: $($report.deployedApp.appId) | ProductId: $($report.deployedApp.productId) | Versao: $($report.deployedApp.appCatalogVersion) | Deployed: $($report.deployedApp.deployed)" -ForegroundColor Green
     }
 
     # Step 8: Disconnect PnP cleanly before isolated Microsoft Graph step.
@@ -301,14 +319,14 @@ try {
     $connected = $true
 
     $graphSpResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$graphAppId'&`$select=id,appId,displayName" -OutputType HashTable -ErrorAction Stop
-    $graphSpList = @($graphSpResp['value'])
+    $graphSpList = if ($graphSpResp -and $graphSpResp.ContainsKey('value') -and $null -ne $graphSpResp['value']) { @($graphSpResp['value'] | Where-Object { $null -ne $_ }) } else { @() }
     if ($graphSpList.Count -eq 0) {
         throw "Service Principal do Microsoft Graph ($graphAppId) nao encontrado."
     }
     $graphSpId = [string]$graphSpList[0]['id']
 
     $spfxSpResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$spfxAppId'&`$select=id,appId,displayName,accountEnabled" -OutputType HashTable -ErrorAction Stop
-    $spfxSpList = @($spfxSpResp['value'])
+    $spfxSpList = if ($spfxSpResp -and $spfxSpResp.ContainsKey('value') -and $null -ne $spfxSpResp['value']) { @($spfxSpResp['value'] | Where-Object { $null -ne $_ }) } else { @() }
     $spfxCreated = $false
     $spfxEnabledUpdated = $false
     if ($spfxSpList.Count -eq 0) {
@@ -328,7 +346,8 @@ try {
 
     $grantUri = "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?`$filter=clientId eq '$spfxSpId' and resourceId eq '$graphSpId'"
     $grantResp = Invoke-MgGraphRequest -Method GET -Uri $grantUri -OutputType HashTable -ErrorAction Stop
-    $allPrincipalsGrant = @($grantResp['value']) | Where-Object { $_['consentType'] -eq 'AllPrincipals' } | Select-Object -First 1
+    $grantValues = if ($grantResp -and $grantResp.ContainsKey('value') -and $null -ne $grantResp['value']) { @($grantResp['value']) } else { @() }
+    $allPrincipalsGrant = $grantValues | Where-Object { $null -ne $_ -and $_['consentType'] -eq 'AllPrincipals' } | Select-Object -First 1
 
     $action = 'unchanged'
     $grantId = $null

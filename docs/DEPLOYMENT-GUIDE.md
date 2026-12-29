@@ -55,6 +55,7 @@ Campos de `config/deploy.example.json`:
     "includeBuildings": true,
     "includeFloors": true,
     "includeDesks": true,
+    "includeRooms": true,
     "outputDirectory": "assets/qr/generated",
     "staticPlaces": []
   }
@@ -74,7 +75,7 @@ Campos de `config/deploy.example.json`:
 | `pageName` | Nome da página moderna `SingleWebPartAppPage` (padrão `checkin.aspx`). |
 | `grantAllInternalUsersRead` | Concede leitura (`Read`) ao grupo de todos os usuários internos no site de check-in. |
 | `defaultPlaceId` | UUID opcional gravado na propriedade da Web Part caso a URL seja aberta sem `?placeId=`. |
-| `qrGeneration` | Controla descoberta automática via Graph, filtros (`includeBuildings`, `includeFloors`, `includeDesks`), diretório de saída (`assets/qr/generated`) e lista `staticPlaces`. |
+| `qrGeneration` | Controla descoberta automática via Graph, filtros (`includeBuildings`, `includeFloors`, `includeDesks`, `includeRooms`), diretório de saída (`assets/qr/generated`) e lista `staticPlaces`. |
 
 ---
 
@@ -88,11 +89,12 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
 ```
 
 Parâmetros úteis do orquestrador `05-Deploy-AllAndVerify.ps1`:
+- `-WhatIf`: suportado de forma uniforme nos **5 scripts (`01`–`05`)** via `[CmdletBinding(SupportsShouldProcess)]`, permitindo simular todas as etapas sem alterar o tenant.
 - `-RebuildPackage`: recompila `places-qr-checkin.sppkg` antes da etapa `02`.
 - `-SkipPermissionApproval`: pula o merge incremental de `oauth2PermissionGrants` na etapa `02`.
 - `-SkipQrGeneration`: pula a etapa `04`.
 - `-VerifyOnly`: executa apenas verificação somente leitura.
-- `-Uninstall`: inicia reversão segura (detalhada na Seção 7).
+- `-Uninstall` (com `-RemoveSite`, `-SkipRecycleBin` e `-RevokeSharedSpfxPermissions` opcionais): inicia reversão segura (detalhada na Seção 7).
 
 ---
 
@@ -176,7 +178,10 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
   -VerifyOnly
 ```
 
-> **Sessão interativa WAM/browser:** tanto a descoberta Graph automática da etapa `04` quanto o `-VerifyOnly` da etapa `05` precisam concluir a autenticação interativa do Microsoft Graph no navegador ou no Web Account Manager (WAM) do Windows.
+> **Sessão interativa WAM/browser e matriz honesta de validação:**
+> - **Validados em tenant real / CLI:** etapas `01`, `02`, `03`, `04` (incluindo descoberta de `room` com `includeRooms: true`) e guardrails de CLI/`-WhatIf`.
+> - **Validados via AST, testes unitários de helpers e `-WhatIf`:** `05 -VerifyOnly` (com fallback multi-idioma em `Site Pages` / `Páginas do Site` para páginas `SingleWebPartAppPage`) e o ciclo destrutivo `-Uninstall -Force` + re-deploy limpo.
+> - Em execução ao vivo, tanto a descoberta Graph da etapa `04` quanto o `-VerifyOnly` da etapa `05` exigem sessão interativa concluída no navegador ou no Web Account Manager (WAM) do Windows.
 
 ---
 
@@ -200,11 +205,18 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
   -ConfigPath .\config\deploy.local.json `
   -Uninstall
 
-# Opcional: remover também o site de check-in
+# Opcional: remover também o site de check-in (enviando para a lixeira do SharePoint Admin)
 pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
   -ConfigPath .\config\deploy.local.json `
   -Uninstall `
   -RemoveSite
+
+# Opcional: remover o site permanentemente (pula a lixeira; exige -Uninstall e -RemoveSite)
+pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
+  -ConfigPath .\config\deploy.local.json `
+  -Uninstall `
+  -RemoveSite `
+  -SkipRecycleBin
 
 # Opcional (uso cuidadoso): revogar cirurgicamente apenas Calendars.ReadWrite e Place.Read.All
 pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
@@ -213,6 +225,8 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
   -RevokeSharedSpfxPermissions
 ```
 
+> **Resolução de `UniqueId` no App Catalog:** durante o `-Uninstall`, o script `05` localiza o pacote por `Id` (`UniqueId`), `ProductId` e `Title`, executa `Uninstall-PnPApp` no site antes da remoção do catálogo e passa `$existingApp.Id` (com `-Force` dinâmico conforme suporte da versão do `PnP.PowerShell`) para `Unpublish-PnPApp` e `Remove-PnPApp`. Isso evita falhas quando o `Id` interno do App Catalog difere do `ProductId` declarado no manifesto `.sppkg`.
+>
 > **Atenção:** `User.Read` e quaisquer outros escopos pré-existentes no principal `08e18876-6177-487e-b8b5-cf950c1e598c` **nunca** são revogados automaticamente, pois podem estar em uso por outras Web Parts SPFx no tenant.
 
 ---

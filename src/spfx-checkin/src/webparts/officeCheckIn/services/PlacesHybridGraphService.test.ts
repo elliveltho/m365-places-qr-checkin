@@ -2,8 +2,10 @@ import type { MSGraphClientV3 } from '@microsoft/sp-http';
 import {
   PlacesHybridGraphService,
   extractPlaceIdFromSearch,
+  getFriendlyGraphErrorMessage,
   getTodayUtcRange,
   isLicensingError,
+  isThrottlingOrUnavailableError,
   isValidPlaceId,
   matchDeskReservation,
   parseGraphUtcDate,
@@ -17,6 +19,10 @@ const FLOOR_ID = '33333333-3333-4333-8333-333333333333';
 const SECTION_ID = '44444444-4444-4444-8444-444444444444';
 const DESK_ID = '55555555-5555-4555-8555-555555555555';
 const DROPIN_DESK_ID = '66666666-6666-4666-8666-666666666666';
+const ROOM_ID = '77777777-7777-4777-8777-777777777777';
+const DESK_ALIAS_ID = '88888888-8888-4888-8888-888888888888';
+const SECTION_ALIAS_ID = '99999999-9999-4999-8999-999999999999';
+const ROOM_MAILBOX = 'room-alpha@contoso.com';
 const DESK_MAILBOX = 'desk-101@contoso.com';
 const OTHER_MAILBOX = 'desk-202@contoso.com';
 const FIXED_NOW = new Date('2026-06-15T14:00:00Z');
@@ -248,6 +254,30 @@ describe('PlacesHybridGraphService helpers', () => {
       expect(parseGraphUtcDate({ dateTime: 'invalid-date', timeZone: 'UTC' })).toBeUndefined();
     });
 
+    it('faz parse válido de data-only YYYY-MM-DD com timeZone UTC e fração de segundo com 7 dígitos', () => {
+      const dateOnly = parseGraphUtcDate({
+        dateTime: '2026-06-15',
+        timeZone: 'UTC'
+      });
+      expect(dateOnly).toBeDefined();
+      expect(isNaN(dateOnly!.getTime())).toBe(false);
+      expect(dateOnly?.toISOString()).toBe('2026-06-15T00:00:00.000Z');
+
+      const sevenDigitFraction = parseGraphUtcDate({
+        dateTime: '2026-06-15T14:30:45.0000000',
+        timeZone: 'UTC'
+      });
+      expect(sevenDigitFraction).toBeDefined();
+      expect(isNaN(sevenDigitFraction!.getTime())).toBe(false);
+      expect(sevenDigitFraction?.toISOString()).toBe('2026-06-15T14:30:45.000Z');
+
+      const sevenDigitNonZero = parseGraphUtcDate({
+        dateTime: '2026-06-15T14:30:45.1234567Z',
+        timeZone: 'UTC'
+      });
+      expect(sevenDigitNonZero?.toISOString()).toBe('2026-06-15T14:30:45.123Z');
+    });
+
     it('retorna localDate YYYY-MM-DD e startUtc/endUtc sem milissegundos', () => {
       const range = getTodayUtcRange(new Date(2026, 5, 15, 12, 0, 0));
       expect(range.localDate).toBe('2026-06-15');
@@ -374,6 +404,44 @@ describe('PlacesHybridGraphService helpers', () => {
       expect(match.pendingAcceptanceBooking?.iCalUId).toBe('ical-none');
       expect(match.pendingAcceptanceBooking?.resourceResponse).toBe('none');
     });
+
+    it('faz match ativo de evento isAllDay válido no dia local e ignora duração zero ou negativa', () => {
+      const localNoon = new Date(2026, 5, 15, 12, 0, 0);
+
+      const validAllDay = makeEvent({
+        id: 'evt-allday-valid',
+        iCalUId: 'ical-allday-valid',
+        isAllDay: true,
+        start: { dateTime: '2026-06-15T00:00:00.0000000', timeZone: 'UTC' },
+        end: { dateTime: '2026-06-16T00:00:00.0000000', timeZone: 'UTC' }
+      });
+
+      const zeroDurationAllDay = makeEvent({
+        id: 'evt-allday-zero',
+        iCalUId: 'ical-allday-zero',
+        isAllDay: true,
+        start: { dateTime: '2026-06-15T00:00:00.0000000', timeZone: 'UTC' },
+        end: { dateTime: '2026-06-15T00:00:00.0000000', timeZone: 'UTC' }
+      });
+
+      const negativeDurationAllDay = makeEvent({
+        id: 'evt-allday-neg',
+        iCalUId: 'ical-allday-neg',
+        isAllDay: true,
+        start: { dateTime: '2026-06-16T00:00:00.0000000', timeZone: 'UTC' },
+        end: { dateTime: '2026-06-15T00:00:00.0000000', timeZone: 'UTC' }
+      });
+
+      const matchValid = matchDeskReservation([validAllDay], DESK_MAILBOX, localNoon);
+      expect(matchValid.activeBooking?.iCalUId).toBe('ical-allday-valid');
+
+      const matchInvalid = matchDeskReservation(
+        [zeroDurationAllDay, negativeDurationAllDay],
+        DESK_MAILBOX,
+        localNoon
+      );
+      expect(matchInvalid).toEqual({});
+    });
   });
 
   describe('isLicensingError', () => {
@@ -391,6 +459,41 @@ describe('PlacesHybridGraphService helpers', () => {
         false
       );
       expect(isLicensingError(new Error('Network timeout'))).toBe(false);
+    });
+  });
+
+  describe('isThrottlingOrUnavailableError & getFriendlyGraphErrorMessage', () => {
+    it('identifica HTTP 429 com Retry-After numérico e inclui segundos na mensagem amigável', () => {
+      const err429 = {
+        statusCode: 429,
+        code: 'TooManyRequests',
+        message: 'Too many requests',
+        headers: { 'Retry-After': '15' }
+      };
+
+      expect(isThrottlingOrUnavailableError(err429)).toBe(true);
+      const message = getFriendlyGraphErrorMessage(err429);
+      expect(message).toContain('429');
+      expect(message).toContain('15');
+    });
+
+    it('identifica HTTP 503 como erro transitório de indisponibilidade', () => {
+      const err503 = {
+        statusCode: 503,
+        code: 'ServiceUnavailable',
+        message: 'Service temporarily unavailable'
+      };
+
+      expect(isThrottlingOrUnavailableError(err503)).toBe(true);
+      expect(getFriendlyGraphErrorMessage(err503)).toContain('503');
+    });
+
+    it('retorna false para erros não transitórios', () => {
+      expect(isThrottlingOrUnavailableError({ statusCode: 400, message: 'Bad request' })).toBe(
+        false
+      );
+      expect(isThrottlingOrUnavailableError({ statusCode: 404, code: 'NotFound' })).toBe(false);
+      expect(isThrottlingOrUnavailableError(new Error('Generic error'))).toBe(false);
     });
   });
 });
@@ -538,6 +641,181 @@ describe('PlacesHybridGraphService', () => {
 
       const service = new PlacesHybridGraphService(client);
       await expect(service.resolvePlaceContext(SECTION_ID)).rejects.toThrow(/seção\/setor/i);
+    });
+
+    it('resolve #microsoft.graph.room com emailAddress na raiz (sem mailboxDetails) e reservablePlaceMode', async () => {
+      const { client } = createMockGraphClient({
+        get: () => ({
+          '@odata.type': '#microsoft.graph.room',
+          placeId: ROOM_ID,
+          displayName: 'Sala Contoso Alpha',
+          emailAddress: ROOM_MAILBOX,
+          mode: { '@odata.type': '#microsoft.graph.reservablePlaceMode' }
+        })
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const ctx = await service.resolvePlaceContext(ROOM_ID);
+      expect(ctx.requestedType).toBe('room');
+      expect(ctx.mode).toBe('deskCheckIn');
+      expect(ctx.deskMailbox).toBe(ROOM_MAILBOX);
+    });
+
+    it('resolve #microsoft.graph.room com emailAddress na raiz e sem mode', async () => {
+      const { client } = createMockGraphClient({
+        get: () => ({
+          '@odata.type': '#microsoft.graph.room',
+          placeId: ROOM_ID,
+          displayName: 'Sala Contoso Beta',
+          emailAddress: ROOM_MAILBOX
+        })
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const ctx = await service.resolvePlaceContext(ROOM_ID);
+      expect(ctx.requestedType).toBe('room');
+      expect(ctx.mode).toBe('deskCheckIn');
+      expect(ctx.deskMailbox).toBe(ROOM_MAILBOX);
+    });
+
+    it('faz fallback para place.emailAddress quando mailboxDetails.emailAddress contém apenas espaços', async () => {
+      const { client } = createMockGraphClient({
+        get: () => ({
+          '@odata.type': '#microsoft.graph.room',
+          placeId: ROOM_ID,
+          displayName: 'Sala Contoso Gamma',
+          mailboxDetails: { emailAddress: '   ' },
+          emailAddress: ROOM_MAILBOX,
+          mode: { '@odata.type': '#microsoft.graph.reservablePlaceMode' }
+        })
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const ctx = await service.resolvePlaceContext(ROOM_ID);
+      expect(ctx.requestedType).toBe('room');
+      expect(ctx.mode).toBe('deskCheckIn');
+      expect(ctx.deskMailbox).toBe(ROOM_MAILBOX);
+    });
+
+    it('resolve #microsoft.graph.room em dropInPlaceMode para dropInDesk', async () => {
+      const { client } = createMockGraphClient({
+        get: () => ({
+          '@odata.type': '#microsoft.graph.room',
+          placeId: ROOM_ID,
+          displayName: 'Sala Livre Contoso',
+          mode: { '@odata.type': '#microsoft.graph.dropInPlaceMode' }
+        })
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const ctx = await service.resolvePlaceContext(ROOM_ID);
+      expect(ctx.requestedType).toBe('room');
+      expect(ctx.mode).toBe('dropInDesk');
+    });
+
+    it('encerra _populateAncestors sem loop infinito quando parentId forma ciclo por placeId ou alias id', async () => {
+      const { client, calls } = createMockGraphClient({
+        get: (call) => {
+          switch (call.path) {
+            case `/places/${DESK_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.desk',
+                id: DESK_ALIAS_ID,
+                placeId: DESK_ID,
+                displayName: 'Mesa Ciclo',
+                parentId: SECTION_ID,
+                mode: { '@odata.type': '#microsoft.graph.reservablePlaceMode' },
+                mailboxDetails: { emailAddress: DESK_MAILBOX }
+              };
+            case `/places/${SECTION_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.section',
+                id: SECTION_ALIAS_ID,
+                placeId: SECTION_ID,
+                displayName: 'Ala Ciclo',
+                parentId: FLOOR_ID
+              };
+            case `/places/${FLOOR_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.floor',
+                placeId: FLOOR_ID,
+                displayName: 'Andar Ciclo',
+                parentId: SECTION_ALIAS_ID
+              };
+            default:
+              throw new Error(`Unexpected GET ${call.path}`);
+          }
+        }
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const ctx = await service.resolvePlaceContext(DESK_ID);
+      expect(ctx.sectionName).toBe('Ala Ciclo');
+      expect(ctx.floorName).toBe('Andar Ciclo');
+      expect(ctx.buildingPlaceId).toBeUndefined();
+      expect(calls).toHaveLength(3);
+
+      const { client: directClient, calls: directCalls } = createMockGraphClient({
+        get: (call) => {
+          switch (call.path) {
+            case `/places/${DESK_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.desk',
+                id: DESK_ALIAS_ID,
+                displayName: 'Mesa Ciclo Direto',
+                parentId: FLOOR_ID,
+                mode: { '@odata.type': '#microsoft.graph.reservablePlaceMode' },
+                mailboxDetails: { emailAddress: DESK_MAILBOX }
+              };
+            case `/places/${FLOOR_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.floor',
+                placeId: FLOOR_ID,
+                displayName: 'Andar Apontando para Alias',
+                parentId: DESK_ALIAS_ID
+              };
+            default:
+              throw new Error(`Unexpected GET ${call.path}`);
+          }
+        }
+      });
+
+      const directService = new PlacesHybridGraphService(directClient);
+      const directCtx = await directService.resolvePlaceContext(DESK_ID);
+      expect(directCtx.floorName).toBe('Andar Apontando para Alias');
+      expect(directCtx.buildingPlaceId).toBeUndefined();
+      expect(directCalls).toHaveLength(2);
+
+      const { client: rootPlaceIdClient, calls: rootPlaceIdCalls } = createMockGraphClient({
+        get: (call) => {
+          switch (call.path) {
+            case `/places/${DESK_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.desk',
+                placeId: DESK_ID,
+                displayName: 'Mesa Ciclo placeId',
+                parentId: FLOOR_ID,
+                mode: { '@odata.type': '#microsoft.graph.reservablePlaceMode' },
+                mailboxDetails: { emailAddress: DESK_MAILBOX }
+              };
+            case `/places/${FLOOR_ID}`:
+              return {
+                '@odata.type': '#microsoft.graph.floor',
+                placeId: FLOOR_ID,
+                displayName: 'Andar Apontando para placeId',
+                parentId: DESK_ID
+              };
+            default:
+              throw new Error(`Unexpected GET ${call.path}`);
+          }
+        }
+      });
+
+      const rootPlaceIdService = new PlacesHybridGraphService(rootPlaceIdClient);
+      const rootPlaceIdCtx = await rootPlaceIdService.resolvePlaceContext(DESK_ID);
+      expect(rootPlaceIdCtx.floorName).toBe('Andar Apontando para placeId');
+      expect(rootPlaceIdCtx.buildingPlaceId).toBeUndefined();
+      expect(rootPlaceIdCalls).toHaveLength(2);
     });
   });
 
@@ -833,6 +1111,125 @@ describe('PlacesHybridGraphService', () => {
       const pendingResult = await pendingService.evaluateDeskState(makeDeskContext(), FIXED_NOW);
       expect(pendingResult.state).toBe('pendingResourceAccept');
       expect(pendingResult.pendingAcceptanceBooking?.iCalUId).toBe('ical-pend');
+    });
+
+    it('codifica iCalUId com +, / e = via encodeURIComponent no GET e envia calendarEventId bruto no POST', async () => {
+      const specialICalUId = '04000000+abc/def=ghi==';
+      const encodedICalUId = encodeURIComponent(specialICalUId);
+      expect(encodedICalUId).toContain('%2B');
+      expect(encodedICalUId).toContain('%2F');
+      expect(encodedICalUId).toContain('%3D');
+
+      const specialEvent = makeEvent({
+        id: 'graph-event-special-id',
+        iCalUId: specialICalUId
+      });
+      let posted = false;
+
+      const { client, calls } = createMockGraphClient({
+        get: (call) => {
+          if (call.path === '/me/calendarView') {
+            return { value: [specialEvent] };
+          }
+          if (call.path === `/places/${DESK_ID}/checkIns/${encodedICalUId}`) {
+            if (!posted) {
+              throw Object.assign(new Error('Not found'), {
+                statusCode: 404,
+                code: 'NotFound'
+              });
+            }
+            return {
+              calendarEventId: specialICalUId,
+              createdDateTime: '2026-06-15T14:02:00Z',
+              checkInMethod: 'manual'
+            };
+          }
+          throw new Error(`Unexpected GET ${call.path}`);
+        },
+        post: (call) => {
+          if (call.path === `/places/${DESK_ID}/checkIns`) {
+            posted = true;
+            return {};
+          }
+          throw new Error(`Unexpected POST ${call.path}`);
+        }
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      const submitResult = await service.submitDeskCheckIn(
+        makeDeskContext(),
+        specialICalUId,
+        false,
+        FIXED_NOW
+      );
+
+      expect(submitResult.confirmed).toBe(true);
+      expect(submitResult.claim?.calendarEventId).toBe(specialICalUId);
+
+      const getCheckInCalls = calls.filter(
+        (c) => c.method === 'GET' && c.path.startsWith(`/places/${DESK_ID}/checkIns/`)
+      );
+      expect(getCheckInCalls.length).toBeGreaterThanOrEqual(2);
+      getCheckInCalls.forEach((c) => {
+        expect(c.path).toBe(`/places/${DESK_ID}/checkIns/${encodedICalUId}`);
+        expect(c.path).toContain('%2B');
+        expect(c.path).toContain('%2F');
+        expect(c.path).toContain('%3D');
+      });
+
+      const postCheckInCalls = calls.filter(
+        (c) => c.method === 'POST' && c.path === `/places/${DESK_ID}/checkIns`
+      );
+      expect(postCheckInCalls).toHaveLength(1);
+      expect(postCheckInCalls[0].body).toEqual({
+        '@odata.type': '#microsoft.graph.checkInClaim',
+        calendarEventId: specialICalUId,
+        checkInMethod: 'manual'
+      });
+    });
+
+    it('propaga Retry-After numérico em erro HTTP 429 no POST e faz zero retry automático', async () => {
+      const activeEvent = makeEvent({
+        id: 'graph-event-429',
+        iCalUId: '04000000-ical-429'
+      });
+
+      const { client, calls } = createMockGraphClient({
+        get: (call) => {
+          if (call.path === '/me/calendarView') {
+            return { value: [activeEvent] };
+          }
+          if (
+            call.path === `/places/${DESK_ID}/checkIns/${encodeURIComponent(activeEvent.iCalUId!)}`
+          ) {
+            throw Object.assign(new Error('Not found'), {
+              statusCode: 404,
+              code: 'NotFound'
+            });
+          }
+          throw new Error(`Unexpected GET ${call.path}`);
+        },
+        post: (call) => {
+          if (call.path === `/places/${DESK_ID}/checkIns`) {
+            throw Object.assign(new Error('Rate limit exceeded'), {
+              statusCode: 429,
+              code: 'TooManyRequests',
+              headers: { 'Retry-After': '12' }
+            });
+          }
+          throw new Error(`Unexpected POST ${call.path}`);
+        }
+      });
+
+      const service = new PlacesHybridGraphService(client);
+      await expect(
+        service.submitDeskCheckIn(makeDeskContext(), activeEvent.iCalUId!, false, FIXED_NOW)
+      ).rejects.toThrow(/12 segundo\(s\)/);
+
+      const postCalls = calls.filter(
+        (c) => c.method === 'POST' && c.path === `/places/${DESK_ID}/checkIns`
+      );
+      expect(postCalls).toHaveLength(1);
     });
   });
 });

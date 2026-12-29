@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Master orchestrator, read-only healthcheck verifier, and safe rollback tool
     for the Microsoft Places QR Check-In multi-tenant deployment pipeline.
@@ -34,6 +34,7 @@ param(
     [switch]$VerifyOnly,
     [switch]$Uninstall,
     [switch]$RemoveSite,
+    [switch]$SkipRecycleBin,
     [switch]$RevokeSharedSpfxPermissions,
     [switch]$Force
 )
@@ -49,6 +50,7 @@ $projectRoot = Get-ProjectRoot
 $pwshExe = Get-PwshExecutable
 
 $script:SpfxSolutionId = '9443f634-319b-4144-abc3-e2add5857da2'
+$script:SpfxSolutionTitle = 'places-qr-checkin-client-side-solution'
 $script:CheckInWebPartId = '91e8db6f-8b76-4fd9-a24d-1ea8b8419c2c'
 $script:GraphAppId = '00000003-0000-0000-c000-000000000000'
 $script:SpfxClientExtAppId = '08e18876-6177-487e-b8b5-cf950c1e598c'
@@ -271,6 +273,44 @@ function Write-VerificationTable {
     Write-Host '=======================================================' -ForegroundColor Cyan
 }
 
+function Test-ScriptSupportsShouldProcess {
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
+        return $false
+    }
+
+    try {
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$parseErrors)
+        if ($null -eq $ast -or $null -eq $ast.ParamBlock) {
+            return $false
+        }
+
+        foreach ($attr in $ast.ParamBlock.Attributes) {
+            if ($attr.TypeName.Name -ieq 'CmdletBinding') {
+                foreach ($namedArg in $attr.NamedArguments) {
+                    if ($namedArg.ArgumentName -ieq 'SupportsShouldProcess') {
+                        if ($namedArg.ExpressionOmitted) {
+                            return $true
+                        }
+                        $argText = $namedArg.Argument.Extent.Text.Trim()
+                        return ($argText -notmatch '(?i)^\$false$')
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        return $false
+    }
+
+    return $false
+}
+
 function Invoke-StepScript {
     param(
         [Parameter(Mandatory)][string]$StepLabel,
@@ -299,7 +339,7 @@ function Invoke-StepScript {
     Write-Host ">>> [$StepLabel] Executando $ScriptFileName em processo pwsh isolado..." -ForegroundColor Cyan
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
-        & $pwshExe -NoProfile -File $scriptPath @Arguments
+        & $pwshExe -NoProfile -File $scriptPath @Arguments | Out-Host
         $code = $LASTEXITCODE
         $stopwatch.Stop()
         $stepRecord.exitCode = $code
@@ -432,6 +472,89 @@ function Get-HttpStatusCode {
     return $null
 }
 
+function Get-DictValueCI {
+    param(
+        [AllowNull()]$Container,
+        [Parameter(Mandatory)][string]$Key
+    )
+    if ($null -eq $Container) { return $null }
+    if ($Container -is [System.Collections.IDictionary]) {
+        if ($Container.Contains($Key)) { return $Container[$Key] }
+        foreach ($k in $Container.Keys) {
+            if ([string]::Equals([string]$k, $Key, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $Container[$k]
+            }
+        }
+        return $null
+    }
+    $prop = $Container.PSObject.Properties | Where-Object { [string]::Equals($_.Name, $Key, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
+function Test-NormalizedGuidMatch {
+    param(
+        [AllowNull()][string]$Candidate,
+        [Parameter(Mandatory)][string]$TargetGuidNoBraces
+    )
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+    $norm = ($Candidate -replace '[{}]', '').Trim()
+    if ([string]::Equals($norm, $TargetGuidNoBraces, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $pattern = "(?i)(?<![0-9a-f-])$([regex]::Escape($TargetGuidNoBraces))(?![0-9a-f-])"
+    return ($norm -match $pattern)
+}
+
+function Inspect-WebPartObject {
+    param(
+        [AllowNull()]$Wp,
+        [Parameter(Mandatory)][string]$TargetGuidNoBraces,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$FoundTypes,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$FoundTypesSet
+    )
+    if ($null -eq $Wp) { return $false }
+    $matched = $false
+
+    $wpTypeRaw = [string](Get-DictValueCI -Container $Wp -Key 'webPartType')
+    $wpType = ($wpTypeRaw -replace '[{}]', '').Trim()
+    if (-not [string]::IsNullOrWhiteSpace($wpType)) {
+        if ($FoundTypesSet.Add($wpType)) {
+            $FoundTypes.Add($wpType)
+        }
+        if (Test-NormalizedGuidMatch -Candidate $wpType -TargetGuidNoBraces $TargetGuidNoBraces) {
+            $matched = $true
+        }
+    }
+
+    if (-not $matched) {
+        $wpIdRaw = [string](Get-DictValueCI -Container $Wp -Key 'id')
+        if (Test-NormalizedGuidMatch -Candidate $wpIdRaw -TargetGuidNoBraces $TargetGuidNoBraces) {
+            $matched = $true
+        }
+    }
+
+    if (-not $matched) {
+        $wpData = Get-DictValueCI -Container $Wp -Key 'data'
+        if ($null -ne $wpData) {
+            try {
+                $dataJson = $wpData | ConvertTo-Json -Depth 12 -Compress
+                if (Test-NormalizedGuidMatch -Candidate $dataJson -TargetGuidNoBraces $TargetGuidNoBraces) {
+                    $matched = $true
+                }
+            }
+            catch {
+                $dataStr = [string]$wpData
+                if (Test-NormalizedGuidMatch -Candidate $dataStr -TargetGuidNoBraces $TargetGuidNoBraces) {
+                    $matched = $true
+                }
+            }
+        }
+    }
+
+    return $matched
+}
+
 $tenantId = $env:PLACES_TENANT_ID
 $expectedUpn = $env:PLACES_EXPECTED_UPN
 $spoHostname = $env:PLACES_SPO_HOSTNAME
@@ -459,17 +582,20 @@ $payload = [ordered]@{
         error       = $null
     }
     page            = [ordered]@{
-        found               = $false
-        id                  = $null
-        name                = $null
-        title               = $null
-        webUrl              = $null
-        publishingState     = $null
-        isPublished         = $false
-        webPartExpandOk     = $false
-        webPartFound        = $false
-        webPartIdsFound     = @()
-        error               = $null
+        found                = $false
+        id                   = $null
+        name                 = $null
+        title                = $null
+        webUrl               = $null
+        publishingState      = $null
+        isPublished          = $false
+        webPartExpandOk      = $false
+        canvasLayoutExpandOk = $false
+        webPartFound         = $false
+        webPartFoundVia      = $null
+        webPartIdsFound      = @()
+        webPartsExpandError  = $null
+        error                = $null
     }
     permissions     = [ordered]@{
         ok                  = $false
@@ -577,6 +703,36 @@ try {
                 }
             }
 
+            # Fallback 1: query /pages without /microsoft.graph.sitePage cast (captures baseSitePage / SingleWebPartAppPage)
+            if (-not $matchedPage) {
+                try {
+                    $rawPagesUri = "https://graph.microsoft.com/v1.0/sites/$siteId/pages"
+                    $nextUri = $rawPagesUri
+                    $guard = 0
+                    while ($nextUri -and $guard -lt 20 -and -not $matchedPage) {
+                        $guard++
+                        $rawResp = Invoke-MgGraphRequest -Method GET -Uri $nextUri -OutputType HashTable -ErrorAction Stop
+                        if ($rawResp -and $rawResp.ContainsKey('value') -and $null -ne $rawResp['value']) {
+                            $targetNoExt = [System.IO.Path]::GetFileNameWithoutExtension($pageName)
+                            foreach ($p in @($rawResp['value'])) {
+                                if ($null -eq $p) { continue }
+                                $pName = [string](Get-DictValueCI -Container $p -Key 'name')
+                                $pNoExt = [System.IO.Path]::GetFileNameWithoutExtension($pName)
+                                if ([string]::Equals($pName, $pageName, [System.StringComparison]::OrdinalIgnoreCase) -or
+                                    [string]::Equals($pNoExt, $targetNoExt, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $matchedPage = $p
+                                    break
+                                }
+                            }
+                        }
+                        $nextUri = if ($rawResp -and $rawResp.ContainsKey('@odata.nextLink')) { [string]$rawResp['@odata.nextLink'] } else { $null }
+                    }
+                }
+                catch {
+                    # Non-fatal; fallback 2 inspects the SitePages library directly.
+                }
+            }
+
             if ($matchedPage) {
                 $payload.page.found = $true
                 $payload.page.id = if ($matchedPage.ContainsKey('id')) { [string]$matchedPage['id'] } else { $null }
@@ -591,45 +747,364 @@ try {
                 }
 
                 if (-not [string]::IsNullOrWhiteSpace($payload.page.id)) {
+                    $foundTypes = New-Object 'System.Collections.Generic.List[string]'
+                    $foundTypesSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                    $canvasError = $null
+
                     try {
                         $expandUri = "https://graph.microsoft.com/v1.0/sites/$siteId/pages/$($payload.page.id)/microsoft.graph.sitePage?`$expand=webParts"
                         $expandedPage = Invoke-MgGraphRequest -Method GET -Uri $expandUri -OutputType HashTable -ErrorAction Stop
                         $payload.page.webPartExpandOk = $true
 
-                        if ([string]::IsNullOrWhiteSpace($payload.page.publishingState) -and $expandedPage.ContainsKey('publishingState') -and $expandedPage['publishingState'] -is [System.Collections.IDictionary]) {
-                            $lvl = [string]$expandedPage['publishingState']['level']
-                            $payload.page.publishingState = $lvl
-                            $payload.page.isPublished = [string]::Equals($lvl, 'published', [System.StringComparison]::OrdinalIgnoreCase)
+                        if ([string]::IsNullOrWhiteSpace($payload.page.publishingState)) {
+                            $expPubState = Get-DictValueCI -Container $expandedPage -Key 'publishingState'
+                            if ($expPubState -is [System.Collections.IDictionary]) {
+                                $lvl = [string](Get-DictValueCI -Container $expPubState -Key 'level')
+                                if (-not [string]::IsNullOrWhiteSpace($lvl)) {
+                                    $payload.page.publishingState = $lvl
+                                    $payload.page.isPublished = [string]::Equals($lvl, 'published', [System.StringComparison]::OrdinalIgnoreCase)
+                                }
+                            }
                         }
 
-                        $foundTypes = New-Object 'System.Collections.Generic.List[string]'
-                        if ($expandedPage.ContainsKey('webParts') -and $expandedPage['webParts']) {
-                            foreach ($wp in @($expandedPage['webParts'])) {
-                                if ($null -eq $wp) { continue }
-                                $wpType = ''
-                                if ($wp -is [System.Collections.IDictionary] -and $wp.ContainsKey('webPartType')) {
-                                    $wpType = ([string]$wp['webPartType'] -replace '[{}]', '').Trim()
+                        $wpList = Get-DictValueCI -Container $expandedPage -Key 'webParts'
+                        if ($wpList) {
+                            foreach ($wp in @($wpList)) {
+                                if (Inspect-WebPartObject -Wp $wp -TargetGuidNoBraces $webPartId -FoundTypes $foundTypes -FoundTypesSet $foundTypesSet) {
+                                    $payload.page.webPartFound = $true
+                                    $payload.page.webPartFoundVia = 'webParts'
                                 }
-                                if (-not [string]::IsNullOrWhiteSpace($wpType)) {
-                                    $foundTypes.Add($wpType)
-                                    if ([string]::Equals($wpType, $webPartId, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                        $payload.page.webPartFound = $true
+                            }
+                        }
+                    }
+                    catch {
+                        $payload.page.webPartsExpandError = "Expand webParts indisponivel: $($_.Exception.Message)"
+                    }
+
+                    # Fallback for SingleWebPartAppPage / pages where webParts expand is empty or unavailable
+                    if (-not $payload.page.webPartFound) {
+                        try {
+                            $canvasUri = "https://graph.microsoft.com/v1.0/sites/$siteId/pages/$($payload.page.id)/microsoft.graph.sitePage?`$expand=canvasLayout"
+                            $canvasPage = Invoke-MgGraphRequest -Method GET -Uri $canvasUri -OutputType HashTable -ErrorAction Stop
+                            $payload.page.canvasLayoutExpandOk = $true
+
+                            if ([string]::IsNullOrWhiteSpace($payload.page.publishingState)) {
+                                $canPubState = Get-DictValueCI -Container $canvasPage -Key 'publishingState'
+                                if ($canPubState -is [System.Collections.IDictionary]) {
+                                    $lvl = [string](Get-DictValueCI -Container $canPubState -Key 'level')
+                                    if (-not [string]::IsNullOrWhiteSpace($lvl)) {
+                                        $payload.page.publishingState = $lvl
+                                        $payload.page.isPublished = [string]::Equals($lvl, 'published', [System.StringComparison]::OrdinalIgnoreCase)
+                                    }
+                                }
+                            }
+
+                            $canvasLayout = Get-DictValueCI -Container $canvasPage -Key 'canvasLayout'
+                            if ($null -ne $canvasLayout) {
+                                $hSections = Get-DictValueCI -Container $canvasLayout -Key 'horizontalSections'
+                                if ($hSections) {
+                                    foreach ($section in @($hSections)) {
+                                        $cols = Get-DictValueCI -Container $section -Key 'columns'
+                                        if (-not $cols) { continue }
+                                        foreach ($col in @($cols)) {
+                                            $colWps = Get-DictValueCI -Container $col -Key 'webparts'
+                                            if (-not $colWps) { continue }
+                                            foreach ($wp in @($colWps)) {
+                                                if (Inspect-WebPartObject -Wp $wp -TargetGuidNoBraces $webPartId -FoundTypes $foundTypes -FoundTypesSet $foundTypesSet) {
+                                                    $payload.page.webPartFound = $true
+                                                    $payload.page.webPartFoundVia = 'canvasLayout'
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                $vSection = Get-DictValueCI -Container $canvasLayout -Key 'verticalSection'
+                                if ($null -ne $vSection) {
+                                    $vWps = Get-DictValueCI -Container $vSection -Key 'webparts'
+                                    if ($vWps) {
+                                        foreach ($wp in @($vWps)) {
+                                            if (Inspect-WebPartObject -Wp $wp -TargetGuidNoBraces $webPartId -FoundTypes $foundTypes -FoundTypesSet $foundTypesSet) {
+                                                $payload.page.webPartFound = $true
+                                                $payload.page.webPartFoundVia = 'canvasLayout'
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (-not $payload.page.webPartFound) {
+                                    try {
+                                        $canvasJson = $canvasLayout | ConvertTo-Json -Depth 15 -Compress
+                                        if (Test-NormalizedGuidMatch -Candidate $canvasJson -TargetGuidNoBraces $webPartId) {
+                                            $payload.page.webPartFound = $true
+                                            $payload.page.webPartFoundVia = 'canvasLayout'
+                                        }
+                                    }
+                                    catch {
+                                        # Non-fatal fallback JSON check
                                     }
                                 }
                             }
                         }
-                        $payload.page.webPartIdsFound = $foundTypes.ToArray()
+                        catch {
+                            $canvasError = "Expand canvasLayout indisponivel: $($_.Exception.Message)"
+                        }
                     }
-                    catch {
-                        $payload.page.error = "Expand webParts indisponivel: $($_.Exception.Message)"
+
+                    $payload.page.webPartIdsFound = $foundTypes.ToArray()
+
+                    if (-not $payload.page.webPartExpandOk -and -not $payload.page.canvasLayoutExpandOk) {
+                        $errParts = @($payload.page.webPartsExpandError, $canvasError) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                        $payload.page.error = $errParts -join ' | '
+                    }
+                    elseif (-not $payload.page.webPartFound -and -not [string]::IsNullOrWhiteSpace($payload.page.webPartsExpandError)) {
+                        $payload.page.error = $payload.page.webPartsExpandError
                     }
                 }
             }
-            elseif ($fallbackUsed) {
-                $payload.page.error = "Pagina '$pageName' nao encontrada (listagem executada sem `$select)."
+
+            # Fallback 2: query Site Pages library directly (Graph hides system webPageLibrary from /lists
+            # and resolves it by localized displayName, e.g. 'Site Pages' EN-US, 'Páginas do Site' PT-BR).
+            if ((-not $payload.page.found) -or (-not $payload.page.webPartFound)) {
+                try {
+                    $sitePagesListIds = New-Object 'System.Collections.Generic.List[string]'
+                    $seenListKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+                    # 2a. Try standard /lists enumeration (works in some tenants/API versions)
+                    try {
+                        $listsResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/sites/$siteId/lists?`$select=id,name,displayName,webUrl,list" -OutputType HashTable -ErrorAction Stop
+                        if ($listsResp -and $listsResp.ContainsKey('value') -and $null -ne $listsResp['value']) {
+                            foreach ($lst in @($listsResp['value'])) {
+                                if ($null -eq $lst) { continue }
+                                $lstMeta = Get-DictValueCI -Container $lst -Key 'list'
+                                $tpl = if ($lstMeta -is [System.Collections.IDictionary]) { [string](Get-DictValueCI -Container $lstMeta -Key 'template') } else { '' }
+                                $lName = [string](Get-DictValueCI -Container $lst -Key 'name')
+                                if ([string]::Equals($tpl, 'webPageLibrary', [System.StringComparison]::OrdinalIgnoreCase) -or
+                                    [string]::Equals($lName, 'SitePages', [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $lid = [string](Get-DictValueCI -Container $lst -Key 'id')
+                                    if (-not [string]::IsNullOrWhiteSpace($lid) -and $seenListKeys.Add($lid)) {
+                                        $sitePagesListIds.Add($lid)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch {
+                        # Continue to direct localized lookup below
+                    }
+
+                    # 2b. Try direct localized Site Pages displayNames (Graph v1.0 resolves hidden system list by title)
+                    $aAcute = [char]0x00E1
+                    $localizedCandidates = @(
+                        'Site Pages',
+                        'SitePages',
+                        "P${aAcute}ginas do Site",
+                        'Paginas do Site',
+                        "P${aAcute}ginas del sitio",
+                        'Pages du site',
+                        'Websiteseiten',
+                        'Pagine del sito'
+                    )
+                    foreach ($candName in $localizedCandidates) {
+                        $encCand = [System.Uri]::EscapeDataString($candName)
+                        if ($seenListKeys.Add($encCand)) {
+                            $sitePagesListIds.Add($encCand)
+                        }
+                    }
+
+                    $targetNoExt = [System.IO.Path]::GetFileNameWithoutExtension($pageName)
+                    foreach ($listRef in $sitePagesListIds) {
+                        if ($payload.page.found -and $payload.page.webPartFound) { break }
+
+                        $listItems = New-Object 'System.Collections.Generic.List[object]'
+                        $selectFieldsUri = "https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listRef/items?`$expand=fields(`$select=Title,FileLeafRef,PageLayoutType,CanvasContent1,LayoutWebpartsContent,_UIVersionString)"
+                        $genericFieldsUri = "https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listRef/items?`$expand=fields"
+
+                        $listOk = $false
+                        try {
+                            $nextUri = $selectFieldsUri
+                            $guard = 0
+                            while ($nextUri -and $guard -lt 20) {
+                                $guard++
+                                $itemsResp = Invoke-MgGraphRequest -Method GET -Uri $nextUri -OutputType HashTable -ErrorAction Stop
+                                $listOk = $true
+                                if ($itemsResp -and $itemsResp.ContainsKey('value') -and $null -ne $itemsResp['value']) {
+                                    foreach ($row in @($itemsResp['value'])) {
+                                        if ($null -ne $row) { $listItems.Add($row) }
+                                    }
+                                }
+                                $nextUri = if ($itemsResp -and $itemsResp.ContainsKey('@odata.nextLink')) { [string]$itemsResp['@odata.nextLink'] } else { $null }
+                            }
+                        }
+                        catch {
+                            $listItems.Clear()
+                            try {
+                                $nextUri = $genericFieldsUri
+                                $guard = 0
+                                while ($nextUri -and $guard -lt 20) {
+                                    $guard++
+                                    $itemsResp = Invoke-MgGraphRequest -Method GET -Uri $nextUri -OutputType HashTable -ErrorAction Stop
+                                    $listOk = $true
+                                    if ($itemsResp -and $itemsResp.ContainsKey('value') -and $null -ne $itemsResp['value']) {
+                                        foreach ($row in @($itemsResp['value'])) {
+                                            if ($null -ne $row) { $listItems.Add($row) }
+                                        }
+                                    }
+                                    $nextUri = if ($itemsResp -and $itemsResp.ContainsKey('@odata.nextLink')) { [string]$itemsResp['@odata.nextLink'] } else { $null }
+                                }
+                            }
+                            catch {
+                                $listOk = $false
+                            }
+                        }
+
+                        if (-not $listOk) { continue }
+
+                        foreach ($it in $listItems) {
+                            $fields = Get-DictValueCI -Container $it -Key 'fields'
+                            if (-not ($fields -is [System.Collections.IDictionary])) { continue }
+
+                            $leaf = [string](Get-DictValueCI -Container $fields -Key 'FileLeafRef')
+                            $leafNoExt = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+
+                            $itWebUrl = [string](Get-DictValueCI -Container $it -Key 'webUrl')
+                            $urlLeaf = ''
+                            if (-not [string]::IsNullOrWhiteSpace($itWebUrl)) {
+                                try {
+                                    $urlLeaf = [System.IO.Path]::GetFileName(([uri]$itWebUrl).AbsolutePath)
+                                }
+                                catch {
+                                    $urlLeaf = ''
+                                }
+                            }
+                            $urlLeafNoExt = [System.IO.Path]::GetFileNameWithoutExtension($urlLeaf)
+
+                            $isMatch = (
+                                [string]::Equals($leaf, $pageName, [System.StringComparison]::OrdinalIgnoreCase) -or
+                                [string]::Equals($leafNoExt, $targetNoExt, [System.StringComparison]::OrdinalIgnoreCase) -or
+                                [string]::Equals($urlLeaf, $pageName, [System.StringComparison]::OrdinalIgnoreCase) -or
+                                [string]::Equals($urlLeafNoExt, $targetNoExt, [System.StringComparison]::OrdinalIgnoreCase)
+                            )
+
+                            if (-not $isMatch) { continue }
+
+                            $itemId = [string](Get-DictValueCI -Container $it -Key 'id')
+                            $payload.page.found = $true
+                            if ([string]::IsNullOrWhiteSpace($payload.page.id)) {
+                                $payload.page.id = $itemId
+                            }
+                            if ([string]::IsNullOrWhiteSpace($payload.page.name)) {
+                                $payload.page.name = if (-not [string]::IsNullOrWhiteSpace($leaf)) { $leaf } else { $urlLeaf }
+                            }
+                            if ([string]::IsNullOrWhiteSpace($payload.page.title)) {
+                                $payload.page.title = [string](Get-DictValueCI -Container $fields -Key 'Title')
+                            }
+                            if ([string]::IsNullOrWhiteSpace($payload.page.webUrl) -and -not [string]::IsNullOrWhiteSpace($itWebUrl)) {
+                                $payload.page.webUrl = $itWebUrl
+                            }
+
+                            # Explicit per-item /fields query when default expand omitted CanvasContent1 / _UIVersionString
+                            if (-not [string]::IsNullOrWhiteSpace($itemId) -and (-not $fields.ContainsKey('CanvasContent1') -or -not $fields.ContainsKey('_UIVersionString'))) {
+                                try {
+                                    $itemFieldsResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listRef/items/$itemId/fields?`$select=Title,FileLeafRef,PageLayoutType,CanvasContent1,LayoutWebpartsContent,_UIVersionString" -OutputType HashTable -ErrorAction Stop
+                                    if ($itemFieldsResp -is [System.Collections.IDictionary]) {
+                                        $fields = $itemFieldsResp
+                                    }
+                                }
+                                catch {
+                                    # Keep $fields from list expansion
+                                }
+                            }
+
+                            if ([string]::IsNullOrWhiteSpace($payload.page.publishingState)) {
+                                $uiVer = [string](Get-DictValueCI -Container $fields -Key '_UIVersionString')
+                                if ([string]::IsNullOrWhiteSpace($uiVer)) {
+                                    $uiVer = [string](Get-DictValueCI -Container $fields -Key 'OData__UIVersionString')
+                                }
+                                if ([string]::IsNullOrWhiteSpace($uiVer) -and -not [string]::IsNullOrWhiteSpace($itemId)) {
+                                    try {
+                                        $verResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listRef/items/$itemId/versions" -OutputType HashTable -ErrorAction Stop
+                                        if ($verResp -and $verResp.ContainsKey('value') -and $null -ne $verResp['value']) {
+                                            $firstVer = @($verResp['value']) | Select-Object -First 1
+                                            if ($firstVer -is [System.Collections.IDictionary]) {
+                                                $uiVer = [string](Get-DictValueCI -Container $firstVer -Key 'id')
+                                            }
+                                        }
+                                    }
+                                    catch {
+                                        # Non-fatal
+                                    }
+                                }
+
+                                if (-not [string]::IsNullOrWhiteSpace($uiVer)) {
+                                    $parsedVer = $null
+                                    if ([version]::TryParse($uiVer.Trim(), [ref]$parsedVer) -and $parsedVer.Major -ge 1 -and $parsedVer.Minor -eq 0) {
+                                        $payload.page.publishingState = "published (v$uiVer)"
+                                        $payload.page.isPublished = $true
+                                    }
+                                    elseif ($uiVer -match '^[1-9]\d*\.0$') {
+                                        $payload.page.publishingState = "published (v$uiVer)"
+                                        $payload.page.isPublished = $true
+                                    }
+                                    else {
+                                        $payload.page.publishingState = "draft (v$uiVer)"
+                                        $payload.page.isPublished = $false
+                                    }
+                                }
+                            }
+
+                            if (-not $payload.page.webPartFound) {
+                                $canvasHtml = [string](Get-DictValueCI -Container $fields -Key 'CanvasContent1')
+                                $layoutHtml = [string](Get-DictValueCI -Container $fields -Key 'LayoutWebpartsContent')
+                                $payload.page.canvasLayoutExpandOk = $true
+
+                                $foundViaList = $false
+                                if (Test-NormalizedGuidMatch -Candidate $canvasHtml -TargetGuidNoBraces $webPartId) {
+                                    $foundViaList = $true
+                                }
+                                elseif (Test-NormalizedGuidMatch -Candidate $layoutHtml -TargetGuidNoBraces $webPartId) {
+                                    $foundViaList = $true
+                                }
+                                else {
+                                    try {
+                                        $fieldsJson = $fields | ConvertTo-Json -Depth 8 -Compress
+                                        if (Test-NormalizedGuidMatch -Candidate $fieldsJson -TargetGuidNoBraces $webPartId) {
+                                            $foundViaList = $true
+                                        }
+                                    }
+                                    catch {
+                                        # Non-fatal fallback
+                                    }
+                                }
+
+                                if ($foundViaList) {
+                                    $payload.page.webPartFound = $true
+                                    $payload.page.webPartFoundVia = 'sitePagesList'
+                                    $payload.page.webPartIdsFound = @($webPartId)
+                                    $payload.page.error = $null
+                                }
+                                else {
+                                    $payload.page.error = "Pagina encontrada na biblioteca SitePages, mas GUID da Web Part '$webPartId' nao apareceu nos campos retornados pelo Graph (tipico de SingleWebPartAppPage; confirme no navegador ou via PnP)."
+                                }
+                            }
+                            break
+                        }
+
+                        if ($payload.page.found) { break }
+                    }
+                }
+                catch {
+                    # Non-fatal; original error handling below reports page missing if still not found.
+                }
             }
-            else {
-                $payload.page.error = "Pagina '$pageName' nao encontrada no site."
+
+            if (-not $payload.page.found) {
+                if ($fallbackUsed) {
+                    $payload.page.error = "Pagina '$pageName' nao encontrada (listagem executada sem `$select)."
+                }
+                else {
+                    $payload.page.error = "Pagina '$pageName' nao encontrada no site."
+                }
             }
         }
         catch {
@@ -753,18 +1228,25 @@ finally {
                             $checks.Add((New-CheckResult -Name "Graph: Pagina $PageNameValue" -Category 'Graph' -Status 'WARN' -Required $false -Details "Pagina encontrada, mas publishingState nao foi retornado."))
                         }
 
-                        if ([bool]$graphResult.page.webPartExpandOk) {
+                        $canvasExpandOk = ($graphResult.page.PSObject.Properties['canvasLayoutExpandOk'] -and [bool]$graphResult.page.canvasLayoutExpandOk)
+                        if ([bool]$graphResult.page.webPartExpandOk -or $canvasExpandOk) {
                             if ([bool]$graphResult.page.webPartFound) {
-                                $checks.Add((New-CheckResult -Name 'Graph: Web Part Check-In' -Category 'Graph' -Status 'PASS' -Required $true -Details "WebPartId $($script:CheckInWebPartId) confirmado na pagina."))
+                                $viaText = if ($graphResult.page.PSObject.Properties['webPartFoundVia'] -and -not [string]::IsNullOrWhiteSpace([string]$graphResult.page.webPartFoundVia)) {
+                                    [string]$graphResult.page.webPartFoundVia
+                                }
+                                else {
+                                    'webParts'
+                                }
+                                $checks.Add((New-CheckResult -Name 'Graph: Web Part Check-In' -Category 'Graph' -Status 'PASS' -Required $true -Details "WebPartId $($script:CheckInWebPartId) confirmado na pagina (via $viaText)."))
                             }
                             else {
                                 $foundList = @($graphResult.page.webPartIdsFound) -join ', '
                                 if ([string]::IsNullOrWhiteSpace($foundList)) { $foundList = 'nenhum' }
-                                $checks.Add((New-CheckResult -Name 'Graph: Web Part Check-In' -Category 'Graph' -Status 'FAIL' -Required $true -Details "WebPartId $($script:CheckInWebPartId) nao encontrado. Encontrados: $foundList"))
+                                $checks.Add((New-CheckResult -Name 'Graph: Web Part Check-In' -Category 'Graph' -Status 'FAIL' -Required $true -Details "WebPartId $($script:CheckInWebPartId) nao encontrado em webParts/canvasLayout. Encontrados: $foundList"))
                             }
                         }
                         else {
-                            $wpNote = if ($graphResult.page.error) { [string]$graphResult.page.error } else { 'Expand webParts nao disponivel.' }
+                            $wpNote = if ($graphResult.page.error) { [string]$graphResult.page.error } else { 'Expand webParts/canvasLayout nao disponivel.' }
                             $checks.Add((New-CheckResult -Name 'Graph: Web Part Check-In' -Category 'Graph' -Status 'WARN' -Required $false -Details $wpNote))
                         }
                     }
@@ -825,7 +1307,7 @@ finally {
     $failedRequired = @($checks | Where-Object { [bool]$_.required -and ([string]$_.status -eq 'FAIL') })
     $allPassed = ($failedRequired.Count -eq 0)
 
-    return [ordered]@{
+    return [PSCustomObject][ordered]@{
         allChecksPassed = $allPassed
         failedRequired  = $failedRequired.Count
         checks          = $checks.ToArray()
@@ -859,6 +1341,9 @@ try {
     if (($RemoveSite -or $RevokeSharedSpfxPermissions) -and -not $Uninstall) {
         throw 'Os parametros -RemoveSite e -RevokeSharedSpfxPermissions so podem ser usados em conjunto com -Uninstall.'
     }
+    if ($SkipRecycleBin -and (-not $Uninstall -or -not $RemoveSite)) {
+        throw 'O parametro -SkipRecycleBin so pode ser usado em conjunto com -Uninstall e -RemoveSite.'
+    }
 
     $summary.mode = if ($Uninstall) { 'uninstall' } elseif ($VerifyOnly) { 'verify' } else { 'deploy' }
 
@@ -889,10 +1374,15 @@ try {
         Write-Host '================ PLANO DE ROLLBACK (-Uninstall) ================' -ForegroundColor Yellow
         Write-Host "  TenantId    : $($cfg.tenantId)" -ForegroundColor Gray
         Write-Host "  Site        : $siteUrl" -ForegroundColor Gray
-        Write-Host "  [1] Remover pagina '$pageNameVal' do site (se existir)." -ForegroundColor Gray
-        Write-Host "  [2] Despublicar e remover app SPFx '$($script:SpfxSolutionId)' do Tenant App Catalog (se existir)." -ForegroundColor Gray
+        Write-Host "  [1] Remover pagina '$pageNameVal' do site e desinstalar app (se instalado)." -ForegroundColor Gray
+        Write-Host "  [2] Despublicar e remover app SPFx '$($script:SpfxSolutionTitle)' ($($script:SpfxSolutionId)) do Tenant App Catalog (se existir)." -ForegroundColor Gray
         if ($RemoveSite) {
-            Write-Host "  [3] REMOVER SITE COMPLETO: $siteUrl (enviado para lixeira/exclusao do SharePoint Admin)." -ForegroundColor Red
+            if ($SkipRecycleBin) {
+                Write-Host "  [3] REMOVER SITE COMPLETO PERMANENTEMENTE (-SkipRecycleBin): $siteUrl (pula a lixeira do SharePoint Admin)." -ForegroundColor Red
+            }
+            else {
+                Write-Host "  [3] REMOVER SITE COMPLETO: $siteUrl (enviado para lixeira/exclusao do SharePoint Admin)." -ForegroundColor Red
+            }
         }
         if ($RevokeSharedSpfxPermissions) {
             Write-Host ''
@@ -907,7 +1397,9 @@ try {
             siteUrl                      = $siteUrl
             pageName                     = $pageNameVal
             solutionId                   = $script:SpfxSolutionId
+            solutionTitle                = $script:SpfxSolutionTitle
             removeSiteRequested          = [bool]$RemoveSite
+            skipRecycleBinRequested      = [bool]$SkipRecycleBin
             revokePermissionsRequested   = [bool]$RevokeSharedSpfxPermissions
             cancelledByUser              = $false
             pnpRollback                  = $null
@@ -940,16 +1432,18 @@ try {
                     Write-Host '>>> [Uninstall | PnP] Executando remocao SharePoint em processo pwsh isolado...' -ForegroundColor Yellow
 
                     $pnpEnv = @{
-                        'PLACES_COMMON_MODULE'   = $commonModulePath
-                        'PLACES_TENANT_ID'       = [string]$cfg.tenantId
-                        'PLACES_PNP_CLIENT_ID'   = [string]$cfg.pnpClientId
-                        'PLACES_SPO_ADMIN_URL'   = [string]$cfg.spoAdminUrl
-                        'PLACES_SITE_URL'        = $siteUrl
-                        'PLACES_PAGE_NAME'       = $pageNameVal
-                        'PLACES_SOLUTION_ID'     = $script:SpfxSolutionId
-                        'PLACES_FALLBACK_CATALOG'= $fallbackCatalogUrl
-                        'PLACES_REMOVE_SITE'     = $(if ($RemoveSite) { '1' } else { '0' })
-                        'PLACES_RESULT_FILE'     = $tempPnpResult
+                        'PLACES_COMMON_MODULE'    = $commonModulePath
+                        'PLACES_TENANT_ID'        = [string]$cfg.tenantId
+                        'PLACES_PNP_CLIENT_ID'    = [string]$cfg.pnpClientId
+                        'PLACES_SPO_ADMIN_URL'    = [string]$cfg.spoAdminUrl
+                        'PLACES_SITE_URL'         = $siteUrl
+                        'PLACES_PAGE_NAME'        = $pageNameVal
+                        'PLACES_SOLUTION_ID'      = $script:SpfxSolutionId
+                        'PLACES_SOLUTION_TITLE'   = $script:SpfxSolutionTitle
+                        'PLACES_FALLBACK_CATALOG' = $fallbackCatalogUrl
+                        'PLACES_REMOVE_SITE'      = $(if ($RemoveSite) { '1' } else { '0' })
+                        'PLACES_SKIP_RECYCLE_BIN' = $(if ($SkipRecycleBin) { '1' } else { '0' })
+                        'PLACES_RESULT_FILE'      = $tempPnpResult
                     }
 
                     $pnpRollbackCommand = @'
@@ -957,55 +1451,128 @@ Set-StrictMode -Version Latest
 Import-Module -Name $env:PLACES_COMMON_MODULE -Force -ErrorAction Stop
 Import-SmartModule -Name 'PnP.PowerShell'
 
+function Get-SafePropString {
+    param(
+        [AllowNull()]$Obj,
+        [Parameter(Mandatory)][string]$PropName
+    )
+    if ($null -eq $Obj) { return '' }
+    $prop = $Obj.PSObject.Properties[$PropName]
+    if ($null -ne $prop -and $null -ne $prop.Value) {
+        return [string]$prop.Value
+    }
+    return ''
+}
+
+function Find-SpfxTenantApp {
+    param(
+        [AllowEmptyCollection()][object[]]$Apps = @(),
+        [Parameter(Mandatory)][string]$TargetSolutionId,
+        [Parameter(Mandatory)][string]$TargetSolutionTitle
+    )
+    $normId = ($TargetSolutionId -replace '[{}]', '').Trim()
+    foreach ($candidate in $Apps) {
+        if ($null -eq $candidate) { continue }
+        $candId = (Get-SafePropString -Obj $candidate -PropName 'Id').Trim().Trim('{}')
+        $candProductId = (Get-SafePropString -Obj $candidate -PropName 'ProductId').Trim().Trim('{}')
+        $candTitle = (Get-SafePropString -Obj $candidate -PropName 'Title').Trim()
+        if (
+            ($candId -ieq $normId) -or
+            ($candProductId -ieq $normId) -or
+            ($candTitle -ieq $TargetSolutionTitle)
+        ) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
 $tenantId = $env:PLACES_TENANT_ID
 $clientId = $env:PLACES_PNP_CLIENT_ID
 $spoAdminUrl = $env:PLACES_SPO_ADMIN_URL
 $siteUrl = $env:PLACES_SITE_URL
 $pageName = $env:PLACES_PAGE_NAME
 $solutionId = $env:PLACES_SOLUTION_ID
+$solutionTitle = $env:PLACES_SOLUTION_TITLE
 $fallbackCatalog = $env:PLACES_FALLBACK_CATALOG
 $removeSite = ($env:PLACES_REMOVE_SITE -eq '1')
+$skipRecycleBin = ($env:PLACES_SKIP_RECYCLE_BIN -eq '1')
 $resultFile = $env:PLACES_RESULT_FILE
 
 $result = [ordered]@{
-    pageRemoved       = $false
-    pageStatus        = 'not-attempted'
-    appUnpublished    = $false
-    appRemoved        = $false
-    appStatus         = 'not-attempted'
-    appCatalogUrl     = $null
-    siteRemoved       = $false
-    siteStatus        = 'skipped'
-    warnings          = New-Object 'System.Collections.Generic.List[string]'
+    pageRemoved            = $false
+    pageStatus             = 'not-attempted'
+    appUninstalledFromSite = $false
+    appCatalogItemId       = $null
+    appTitle               = $null
+    appUnpublished         = $false
+    appRemoved             = $false
+    appStatus              = 'not-attempted'
+    appCatalogUrl          = $null
+    siteRemoved            = $false
+    skipRecycleBinUsed     = $false
+    siteStatus             = 'skipped'
+    warnings               = New-Object 'System.Collections.Generic.List[string]'
 }
 
 $connected = $false
 try {
-    # 1. Remove page from target site (ignore if site or page no longer exists)
+    # 1. Remove page and uninstall app from target site (ignore if site or page no longer exists)
     try {
         Connect-PnPOnline -Url $siteUrl -Interactive -ClientId $clientId -Tenant $tenantId -ErrorAction Stop
         $connected = $true
-        $existingPage = $null
+
         try {
-            $existingPage = Get-PnPPage -Identity $pageName -ErrorAction SilentlyContinue
+            $existingPage = $null
+            try {
+                $existingPage = Get-PnPPage -Identity $pageName -ErrorAction SilentlyContinue
+            }
+            catch {
+                $existingPage = $null
+            }
+
+            if ($existingPage) {
+                Remove-PnPPage -Identity $pageName -Force -ErrorAction Stop
+                $result.pageRemoved = $true
+                $result.pageStatus = 'removed'
+                Write-Host "[Uninstall | PnP] Pagina '$pageName' removida." -ForegroundColor Green
+            }
+            else {
+                $result.pageStatus = 'not-found'
+                Write-Host "[Uninstall | PnP] Pagina '$pageName' nao encontrada (ja ausente)." -ForegroundColor Gray
+            }
         }
         catch {
-            $existingPage = $null
+            $msg = "Nao foi possivel acessar/remover pagina '$pageName' em '$siteUrl': $($_.Exception.Message)"
+            $result.pageStatus = 'warning'
+            $result.warnings.Add($msg)
+            Write-Warning $msg
         }
 
-        if ($existingPage) {
-            Remove-PnPPage -Identity $pageName -Force -ErrorAction Stop
-            $result.pageRemoved = $true
-            $result.pageStatus = 'removed'
-            Write-Host "[Uninstall | PnP] Pagina '$pageName' removida." -ForegroundColor Green
+        # Uninstall app from target site if installed (PnP 3.4.1 stores list UniqueId in Id and may omit ProductId)
+        try {
+            $siteApps = @(Get-PnPApp -Scope Tenant -ErrorAction SilentlyContinue)
+            $siteApp = Find-SpfxTenantApp -Apps $siteApps -TargetSolutionId $solutionId -TargetSolutionTitle $solutionTitle
+            if ($siteApp) {
+                $installedVer = (Get-SafePropString -Obj $siteApp -PropName 'InstalledVersion').Trim()
+                if (-not [string]::IsNullOrWhiteSpace($installedVer)) {
+                    Uninstall-PnPApp -Identity $siteApp.Id -Scope Tenant -ErrorAction Stop
+                    $result.appUninstalledFromSite = $true
+                    Write-Host "[Uninstall | PnP] App '$(Get-SafePropString -Obj $siteApp -PropName 'Title')' ($($siteApp.Id)) desinstalado do site (versao '$installedVer')." -ForegroundColor Green
+                }
+                else {
+                    Write-Host "[Uninstall | PnP] App '$(Get-SafePropString -Obj $siteApp -PropName 'Title')' ($($siteApp.Id)) nao estava instalado neste site." -ForegroundColor Gray
+                }
+            }
         }
-        else {
-            $result.pageStatus = 'not-found'
-            Write-Host "[Uninstall | PnP] Pagina '$pageName' nao encontrada (ja ausente)." -ForegroundColor Gray
+        catch {
+            $warnMsg = "Nao foi possivel desinstalar app do site '$siteUrl': $($_.Exception.Message)"
+            $result.warnings.Add($warnMsg)
+            Write-Warning $warnMsg
         }
     }
     catch {
-        $msg = "Nao foi possivel acessar/remover pagina '$pageName' em '$siteUrl': $($_.Exception.Message)"
+        $msg = "Nao foi possivel conectar ao site '$siteUrl' para remover pagina/desinstalar app: $($_.Exception.Message)"
         $result.pageStatus = 'warning'
         $result.warnings.Add($msg)
         Write-Warning $msg
@@ -1040,19 +1607,27 @@ try {
         Connect-PnPOnline -Url $catalogUrl -Interactive -ClientId $clientId -Tenant $tenantId -ErrorAction Stop
         $connected = $true
 
-        $existingApp = $null
-        try {
-            $existingApp = Get-PnPApp -Identity $solutionId -Scope Tenant -ErrorAction SilentlyContinue
-        }
-        catch {
-            $existingApp = $null
-        }
+        $catalogApps = @(Get-PnPApp -Scope Tenant -ErrorAction Stop)
+        $existingApp = Find-SpfxTenantApp -Apps $catalogApps -TargetSolutionId $solutionId -TargetSolutionTitle $solutionTitle
 
         if ($existingApp) {
+            $result.appCatalogItemId = [string]$existingApp.Id
+            $result.appTitle = (Get-SafePropString -Obj $existingApp -PropName 'Title')
+
+            $unpublishCmd = Get-Command -Name 'Unpublish-PnPApp' -ErrorAction Stop
+            $unpublishParams = @{
+                Identity    = $existingApp.Id
+                Scope       = 'Tenant'
+                ErrorAction = 'Stop'
+            }
+            if ($unpublishCmd.Parameters.ContainsKey('Force')) {
+                $unpublishParams['Force'] = $true
+            }
+
             try {
-                Unpublish-PnPApp -Identity $solutionId -Scope Tenant -ErrorAction Stop
+                Unpublish-PnPApp @unpublishParams
                 $result.appUnpublished = $true
-                Write-Host "[Uninstall | PnP] App '$solutionId' despublicado." -ForegroundColor Green
+                Write-Host "[Uninstall | PnP] App '$($result.appTitle)' ($($existingApp.Id)) despublicado." -ForegroundColor Green
             }
             catch {
                 $warnMsg = "Unpublish-PnPApp retornou aviso (pode ja estar despublicado): $($_.Exception.Message)"
@@ -1060,18 +1635,28 @@ try {
                 Write-Warning $warnMsg
             }
 
-            Remove-PnPApp -Identity $solutionId -Scope Tenant -ErrorAction Stop
+            $removeAppCmd = Get-Command -Name 'Remove-PnPApp' -ErrorAction Stop
+            $removeAppParams = @{
+                Identity    = $existingApp.Id
+                Scope       = 'Tenant'
+                ErrorAction = 'Stop'
+            }
+            if ($removeAppCmd.Parameters.ContainsKey('Force')) {
+                $removeAppParams['Force'] = $true
+            }
+
+            Remove-PnPApp @removeAppParams
             $result.appRemoved = $true
             $result.appStatus = 'removed'
-            Write-Host "[Uninstall | PnP] App '$solutionId' removido do Tenant App Catalog." -ForegroundColor Green
+            Write-Host "[Uninstall | PnP] App '$($result.appTitle)' ($($existingApp.Id)) removido do Tenant App Catalog." -ForegroundColor Green
         }
         else {
             $result.appStatus = 'not-found'
-            Write-Host "[Uninstall | PnP] App '$solutionId' nao encontrado no App Catalog (ja ausente)." -ForegroundColor Gray
+            Write-Host "[Uninstall | PnP] App '$solutionTitle' ($solutionId) nao encontrado no App Catalog (ja ausente)." -ForegroundColor Gray
         }
     }
     catch {
-        throw "Falha ao remover app '$solutionId' do App Catalog '$catalogUrl': $($_.Exception.Message)"
+        throw "Falha ao remover app '$solutionTitle' ($solutionId) do App Catalog '$catalogUrl': $($_.Exception.Message)"
     }
 
     if ($connected) {
@@ -1087,10 +1672,27 @@ try {
         try {
             $existingSite = Get-PnPTenantSite -Url $siteUrl -ErrorAction SilentlyContinue
             if ($existingSite) {
-                Remove-PnPTenantSite -Url $siteUrl -Force -ErrorAction Stop
+                $removeSiteCmd = Get-Command -Name 'Remove-PnPTenantSite' -ErrorAction Stop
+                $removeSiteParams = @{
+                    Url         = $siteUrl
+                    Force       = $true
+                    ErrorAction = 'Stop'
+                }
+                if ($skipRecycleBin) {
+                    if ($removeSiteCmd.Parameters.ContainsKey('SkipRecycleBin')) {
+                        $removeSiteParams['SkipRecycleBin'] = $true
+                        $result.skipRecycleBinUsed = $true
+                    }
+                    else {
+                        $warnMsg = 'Remove-PnPTenantSite nao suporta -SkipRecycleBin nesta versao do PnP.PowerShell; site sera enviado para a lixeira.'
+                        $result.warnings.Add($warnMsg)
+                        Write-Warning $warnMsg
+                    }
+                }
+                Remove-PnPTenantSite @removeSiteParams
                 $result.siteRemoved = $true
                 $result.siteStatus = 'removed'
-                Write-Host "[Uninstall | PnP] Site '$siteUrl' removido." -ForegroundColor Green
+                Write-Host "[Uninstall | PnP] Site '$siteUrl' removido (SkipRecycleBin=$($result.skipRecycleBinUsed))." -ForegroundColor Green
             }
             else {
                 $result.siteStatus = 'not-found'
@@ -1333,6 +1935,8 @@ finally {
         $cfg = Read-DeployConfig -ConfigPath $effectiveConfigPath -Overrides $overrides -AllowPlaceholders
 
         # Stage 2: 02-Deploy-SPFxPackageAndPermissions.ps1
+        $suppressChildConfirm = ($Force -or ($ConfirmPreference -eq 'None'))
+
         $args02 = New-Object 'System.Collections.Generic.List[string]'
         $args02.Add('-ConfigPath')
         $args02.Add($effectiveConfigPath)
@@ -1344,6 +1948,9 @@ finally {
         }
         if ($SkipPermissionApproval) {
             $args02.Add('-SkipPermissionApproval')
+        }
+        if ($suppressChildConfirm) {
+            $args02.Add('-Confirm:$false')
         }
 
         if ($PSCmdlet.ShouldProcess('02-Deploy-SPFxPackageAndPermissions.ps1', 'Executar etapa 2 (deploy SPFx e permissoes Graph)')) {
@@ -1369,6 +1976,9 @@ finally {
                 $args03.Add("https://$spoHost$siteRel")
             }
         }
+        if ($suppressChildConfirm) {
+            $args03.Add('-Confirm:$false')
+        }
 
         if ($PSCmdlet.ShouldProcess('03-Provision-CheckInSiteAndPage.ps1', 'Executar etapa 3 (provisionamento do site e pagina checkin)')) {
             $step03 = Invoke-StepScript -StepLabel 'Etapa 3/4' -ScriptFileName '03-Provision-CheckInSiteAndPage.ps1' -Arguments $args03.ToArray()
@@ -1391,6 +2001,10 @@ finally {
             $args04 = New-Object 'System.Collections.Generic.List[string]'
             $args04.Add('-ConfigPath')
             $args04.Add($effectiveConfigPath)
+            $script04Path = Join-Path -Path $PSScriptRoot -ChildPath '04-Export-PlacesQrCodes.ps1'
+            if ($suppressChildConfirm -and (Test-ScriptSupportsShouldProcess -ScriptPath $script04Path)) {
+                $args04.Add('-Confirm:$false')
+            }
 
             if ($PSCmdlet.ShouldProcess('04-Export-PlacesQrCodes.ps1', 'Executar etapa 4 (exportacao de QR codes Microsoft Places)')) {
                 $step04 = Invoke-StepScript -StepLabel 'Etapa 4/4' -ScriptFileName '04-Export-PlacesQrCodes.ps1' -Arguments $args04.ToArray()

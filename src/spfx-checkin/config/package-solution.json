@@ -16,10 +16,10 @@
     },
     "metadata": {
       "shortDescription": {
-        "default": "Check-in híbrido de escritório (Work Location) e estação de trabalho (Desk) no Microsoft Places via QR Code"
+        "default": "Check-in híbrido de escritório (Work Location), estação de trabalho (Desk) e sala (Room) no Microsoft Places via QR Code"
       },
       "longDescription": {
-        "default": "Web Part SPFx para check-in híbrido no Microsoft Places via QR Code: presença em prédio ou andar (Work Location, custo zero via setCurrentLocation) e check-in em estação de trabalho reservável (checkInClaim)."
+        "default": "Web Part SPFx para check-in híbrido no Microsoft Places via QR Code: presença em prédio ou andar (Work Location, custo zero via setCurrentLocation) e check-in em estação de trabalho ou sala reservável (checkInClaim)."
       },
       "screenshotPaths": [],
       "videoUrl": "",

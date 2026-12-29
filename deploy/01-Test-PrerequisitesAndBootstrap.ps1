@@ -65,6 +65,7 @@ $report = [ordered]@{
         buildings = $null
         floors    = $null
         desks     = $null
+        rooms     = $null
     }
     pnpApp          = [ordered]@{
         clientId                 = $null
@@ -90,9 +91,11 @@ function Get-HttpStatusCodeFromError {
     if ($ex -and $ex.PSObject.Properties['Response'] -and $ex.Response -and $ex.Response.PSObject.Properties['StatusCode']) {
         return [int]$ex.Response.StatusCode
     }
-    $msg = [string]$ex.Message
-    if ($msg -match '(?i)\b(400|401|403|404|409|429|500|502|503)\b') {
-        return [int]$Matches[1]
+    if ($ex) {
+        $msg = [string]$ex.Message
+        if ($msg -match '(?i)\b(400|401|403|404|409|429|500|502|503)\b') {
+            return [int]$Matches[1]
+        }
     }
     return $null
 }
@@ -121,8 +124,9 @@ function Get-PlacesCollection {
         while ($nextUri -and $pageCount -lt 20) {
             $pageCount++
             $resp = Invoke-MgGraphRequest -Method GET -Uri $nextUri -OutputType HashTable -ErrorAction Stop
-            if ($resp -and $resp.ContainsKey('value')) {
+            if ($resp -and $resp.ContainsKey('value') -and $null -ne $resp['value']) {
                 foreach ($row in @($resp['value'])) {
+                    if ($null -eq $row) { continue }
                     $items.Add([ordered]@{
                         id          = $row['id']
                         displayName = $row['displayName']
@@ -184,8 +188,9 @@ try {
     $pnpModPath = Resolve-SmartModulePath -Name 'PnP.PowerShell'
 
     if (-not $pnpModPath -and $AutoInstallModules) {
-        Write-Host "[01 | Bootstrap] Instalando PnP.PowerShell em subprocesso isolado..." -ForegroundColor Yellow
-        $installCmd = @'
+        if ($PSCmdlet.ShouldProcess('PnP.PowerShell', 'Instalar modulo no escopo CurrentUser em subprocesso isolado')) {
+            Write-Host "[01 | Bootstrap] Instalando PnP.PowerShell em subprocesso isolado..." -ForegroundColor Yellow
+            $installCmd = @'
 if (Get-Command -Name 'Install-PSResource' -ErrorAction SilentlyContinue) {
     try {
         Install-PSResource -Name 'PnP.PowerShell' -Scope CurrentUser -TrustRepository -ErrorAction Stop
@@ -198,8 +203,14 @@ else {
     Install-Module -Name 'PnP.PowerShell' -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
 }
 '@
-        Invoke-IsolatedPwshScript -Command $installCmd
-        $pnpModPath = Resolve-SmartModulePath -Name 'PnP.PowerShell'
+            Invoke-IsolatedPwshScript -Command $installCmd
+            $pnpModPath = Resolve-SmartModulePath -Name 'PnP.PowerShell'
+        }
+        else {
+            $pnpInstallSkipMsg = 'Instalacao do modulo PnP.PowerShell ignorada devido a -WhatIf.'
+            $report.warnings.Add($pnpInstallSkipMsg)
+            Write-Warning $pnpInstallSkipMsg
+        }
     }
 
     $report.prerequisites.graphModulePath = $graphModPath
@@ -230,153 +241,184 @@ else {
     }
 
     # Step 3: Import Microsoft.Graph.Authentication and connect (Process scope).
-    Import-SmartModule -Name 'Microsoft.Graph.Authentication' -AutoInstallModules:$AutoInstallModules
-    $report.prerequisites.graphModulePath = Resolve-SmartModulePath -Name 'Microsoft.Graph.Authentication'
-
-    $graphScopes = @(
-        'User.Read',
-        'Organization.Read.All',
-        'Directory.Read.All',
-        'Place.Read.All',
-        'Sites.Read.All'
-    )
-
-    $connectParams = @{
-        ContextScope = 'Process'
-        Scopes       = $graphScopes
-        NoWelcome    = $true
-        ErrorAction  = 'Stop'
-    }
-
-    $configuredTenantId = [string]$cfg.tenantId
-    if (-not (Test-IsPlaceholderValue -Value $configuredTenantId)) {
-        $connectParams['TenantId'] = $configuredTenantId
-    }
-
-    Write-Host "[01 | Bootstrap] Conectando ao Microsoft Graph (escopo de processo)..." -ForegroundColor Yellow
-    Connect-MgGraph @connectParams
-    $graphConnected = $true
-
-    # Step 4: Validate TenantId and Account.
-    $ctx = Get-MgContext
-    if (-not $ctx) {
-        throw 'Falha ao obter contexto do Microsoft Graph apos autenticacao.'
-    }
-
-    $actualTenantId = [string]$ctx.TenantId
-    $actualAccount = [string]$ctx.Account
-    $report.graphContext.tenantId = $actualTenantId
-    $report.graphContext.account = $actualAccount
-
-    if (-not (Test-IsPlaceholderValue -Value $configuredTenantId)) {
-        if (-not [string]::Equals($actualTenantId, $configuredTenantId, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Tenant autenticado ($actualTenantId) diverge do tenantId configurado ($configuredTenantId)."
+    $skipGraphDueToWhatIf = $false
+    if (-not $graphModPath -and $AutoInstallModules) {
+        if ($PSCmdlet.ShouldProcess('Microsoft.Graph.Authentication', 'Instalar modulo no escopo CurrentUser')) {
+            Import-SmartModule -Name 'Microsoft.Graph.Authentication' -AutoInstallModules
         }
-        $report.graphContext.tenantValidated = $true
-    }
-    else {
-        $report.graphContext.tenantValidated = $true
-    }
-
-    $configuredAdminUpn = [string]$cfg.expectedAdminUpn
-    if (-not (Test-IsPlaceholderValue -Value $configuredAdminUpn)) {
-        if (-not [string]::Equals($actualAccount, $configuredAdminUpn, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Conta autenticada ($actualAccount) diverge de expectedAdminUpn ($configuredAdminUpn)."
+        else {
+            $graphInstallSkipMsg = 'Instalacao do modulo Microsoft.Graph.Authentication ignorada devido a -WhatIf.'
+            $report.warnings.Add($graphInstallSkipMsg)
+            Write-Warning $graphInstallSkipMsg
         }
-        $report.graphContext.adminUpnValidated = $true
     }
 
-    Write-Host "[01 | Bootstrap] Graph validado | Tenant: $actualTenantId | Conta: $actualAccount" -ForegroundColor Green
+    if (-not (Get-Module -Name 'Microsoft.Graph.Authentication' -ErrorAction SilentlyContinue)) {
+        if (Resolve-SmartModulePath -Name 'Microsoft.Graph.Authentication') {
+            Import-SmartModule -Name 'Microsoft.Graph.Authentication'
+        }
+        elseif ($WhatIfPreference) {
+            $skipGraphDueToWhatIf = $true
+            $whatIfGraphMsg = 'Execucao em modo -WhatIf: modulo Microsoft.Graph.Authentication ausente; etapas de consulta Graph, registro de app e atualizacao de config foram ignoradas.'
+            $report.warnings.Add($whatIfGraphMsg)
+            Write-Warning $whatIfGraphMsg
+        }
+        else {
+            Import-SmartModule -Name 'Microsoft.Graph.Authentication'
+        }
+    }
 
-    # Step 5: Auto-discover spoHostname and derive spoAdminUrl.
-    Write-Host "[01 | Bootstrap] Descobrindo hostname do SharePoint Online..." -ForegroundColor Cyan
-    $rootSite = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/sites/root?$select=id,webUrl,siteCollection' -OutputType HashTable -ErrorAction Stop
+    $actualTenantId = $null
+    $actualAccount = $null
     $discoveredHostname = $null
-    if ($rootSite.ContainsKey('webUrl') -and -not [string]::IsNullOrWhiteSpace([string]$rootSite['webUrl'])) {
-        $discoveredHostname = ([uri][string]$rootSite['webUrl']).Host
-    }
-    elseif ($rootSite.ContainsKey('siteCollection') -and $rootSite['siteCollection'] -and $rootSite['siteCollection'].ContainsKey('hostname')) {
-        $discoveredHostname = [string]$rootSite['siteCollection']['hostname']
-    }
-
-    if ([string]::IsNullOrWhiteSpace($discoveredHostname)) {
-        throw 'Nao foi possivel descobrir spoHostname a partir de /v1.0/sites/root.'
-    }
-
     $derivedAdminUrl = $null
-    if ($discoveredHostname -match '^([^.]+)\.sharepoint\.com$') {
-        $derivedAdminUrl = "https://$($Matches[1])-admin.sharepoint.com"
-    }
-    else {
-        throw "Hostname SharePoint inesperado descoberto: $discoveredHostname"
-    }
-
-    $report.sharePoint.spoHostname = $discoveredHostname
-    $report.sharePoint.spoAdminUrl = $derivedAdminUrl
-    $report.sharePoint.rootSiteId = if ($rootSite.ContainsKey('id')) { [string]$rootSite['id'] } else { $null }
-    Write-Host "[01 | Bootstrap] SPO descoberto: $discoveredHostname | Admin: $derivedAdminUrl" -ForegroundColor Green
-
-    # Step 6: Microsoft Places inventory.
-    Write-Host "[01 | Bootstrap] Consultando inventario Microsoft Places..." -ForegroundColor Cyan
-    $report.placesInventory.buildings = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.building' -Label 'building'
-    $report.placesInventory.floors = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.floor' -Label 'floor'
-    $report.placesInventory.desks = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.desk' -Label 'desk'
-
-    Write-Host "[01 | Bootstrap] Places -> buildings: $($report.placesInventory.buildings.count), floors: $($report.placesInventory.floors.count), desks: $($report.placesInventory.desks.count)" -ForegroundColor Gray
-
-    # Step 7: Check if pnpClientId exists in Entra ID.
     $effectivePnPClientId = [string]$cfg.pnpClientId
     $pnpAppExists = $false
 
-    if (-not (Test-IsPlaceholderValue -Value $effectivePnPClientId)) {
-        $parsedGuid = [guid]::Empty
-        if (-not [guid]::TryParse($effectivePnPClientId, [ref]$parsedGuid)) {
-            throw "pnpClientId invalido (nao e GUID): $effectivePnPClientId"
+    if (-not $skipGraphDueToWhatIf) {
+        $report.prerequisites.graphModulePath = Resolve-SmartModulePath -Name 'Microsoft.Graph.Authentication'
+
+        $graphScopes = @(
+            'User.Read',
+            'Organization.Read.All',
+            'Directory.Read.All',
+            'Place.Read.All',
+            'Sites.Read.All'
+        )
+
+        $connectParams = @{
+            ContextScope = 'Process'
+            Scopes       = $graphScopes
+            NoWelcome    = $true
+            ErrorAction  = 'Stop'
         }
 
-        $safeAppId = $parsedGuid.ToString()
-        $appUri = "https://graph.microsoft.com/v1.0/applications?`$filter=appId eq '$safeAppId'&`$select=id,appId,displayName,publicClient,requiredResourceAccess"
-        $appResp = Invoke-MgGraphRequest -Method GET -Uri $appUri -OutputType HashTable -ErrorAction Stop
-        $apps = @()
-        if ($appResp -and $appResp.ContainsKey('value') -and $null -ne $appResp['value']) {
-            $apps = @($appResp['value'])
+        $configuredTenantId = [string]$cfg.tenantId
+        if (-not (Test-IsPlaceholderValue -Value $configuredTenantId)) {
+            $connectParams['TenantId'] = $configuredTenantId
         }
 
-        $report.pnpApp.clientId = $safeAppId
-        if ($apps.Count -gt 0 -and $null -ne $apps[0]) {
-            $appObj = $apps[0]
-            $pnpAppExists = $true
-            $report.pnpApp.existsInEntra = $true
-            $report.pnpApp.displayName = if ($appObj.ContainsKey('displayName')) { [string]$appObj['displayName'] } else { $null }
-            if ($appObj.ContainsKey('publicClient') -and $appObj['publicClient'] -and $appObj['publicClient'].ContainsKey('isFallbackPublicClient')) {
-                $report.pnpApp.isFallbackPublicClient = [bool]$appObj['publicClient']['isFallbackPublicClient']
+        Write-Host "[01 | Bootstrap] Conectando ao Microsoft Graph (escopo de processo)..." -ForegroundColor Yellow
+        Connect-MgGraph @connectParams
+        $graphConnected = $true
+
+        # Step 4: Validate TenantId and Account.
+        $ctx = Get-MgContext
+        if (-not $ctx) {
+            throw 'Falha ao obter contexto do Microsoft Graph apos autenticacao.'
+        }
+
+        $actualTenantId = [string]$ctx.TenantId
+        $actualAccount = [string]$ctx.Account
+        $report.graphContext.tenantId = $actualTenantId
+        $report.graphContext.account = $actualAccount
+
+        if (-not (Test-IsPlaceholderValue -Value $configuredTenantId)) {
+            if (-not [string]::Equals($actualTenantId, $configuredTenantId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Tenant autenticado ($actualTenantId) diverge do tenantId configurado ($configuredTenantId)."
             }
-            if ($appObj.ContainsKey('requiredResourceAccess') -and $appObj['requiredResourceAccess']) {
-                $report.pnpApp.requiredResourceAccessCount = @($appObj['requiredResourceAccess']).Count
-            }
-            Write-Host "[01 | Bootstrap] App PnP encontrado no Entra ID: $($report.pnpApp.displayName) ($safeAppId)" -ForegroundColor Green
+            $report.graphContext.tenantValidated = $true
         }
         else {
-            Write-Warning "App PnP ($safeAppId) nao encontrado no Entra ID deste tenant."
+            $report.graphContext.tenantValidated = $true
         }
-    }
-    else {
-        $effectivePnPClientId = ''
-        Write-Warning 'pnpClientId nao informado ou ainda esta com placeholder.'
-    }
 
-    # Step 8: Disconnect from Graph BEFORE any PnP subprocess work.
-    Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
-    $graphConnected = $false
+        $configuredAdminUpn = [string]$cfg.expectedAdminUpn
+        if (-not (Test-IsPlaceholderValue -Value $configuredAdminUpn)) {
+            if (-not [string]::Equals($actualAccount, $configuredAdminUpn, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Conta autenticada ($actualAccount) diverge de expectedAdminUpn ($configuredAdminUpn)."
+            }
+            $report.graphContext.adminUpnValidated = $true
+        }
+
+        Write-Host "[01 | Bootstrap] Graph validado | Tenant: $actualTenantId | Conta: $actualAccount" -ForegroundColor Green
+
+        # Step 5: Auto-discover spoHostname and derive spoAdminUrl.
+        Write-Host "[01 | Bootstrap] Descobrindo hostname do SharePoint Online..." -ForegroundColor Cyan
+        $rootSite = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/sites/root?$select=id,webUrl,siteCollection' -OutputType HashTable -ErrorAction Stop
+        if ($rootSite -and $rootSite.ContainsKey('webUrl') -and -not [string]::IsNullOrWhiteSpace([string]$rootSite['webUrl'])) {
+            $discoveredHostname = ([uri][string]$rootSite['webUrl']).Host
+        }
+        elseif ($rootSite -and $rootSite.ContainsKey('siteCollection') -and ($rootSite['siteCollection'] -is [System.Collections.IDictionary]) -and $rootSite['siteCollection'].ContainsKey('hostname')) {
+            $discoveredHostname = [string]$rootSite['siteCollection']['hostname']
+        }
+
+        if ([string]::IsNullOrWhiteSpace($discoveredHostname)) {
+            throw 'Nao foi possivel descobrir spoHostname a partir de /v1.0/sites/root.'
+        }
+
+        if ($discoveredHostname -match '^([^.]+)\.sharepoint\.com$') {
+            $derivedAdminUrl = "https://$($Matches[1])-admin.sharepoint.com"
+        }
+        else {
+            throw "Hostname SharePoint inesperado descoberto: $discoveredHostname"
+        }
+
+        $report.sharePoint.spoHostname = $discoveredHostname
+        $report.sharePoint.spoAdminUrl = $derivedAdminUrl
+        $report.sharePoint.rootSiteId = if ($rootSite -and $rootSite.ContainsKey('id')) { [string]$rootSite['id'] } else { $null }
+        Write-Host "[01 | Bootstrap] SPO descoberto: $discoveredHostname | Admin: $derivedAdminUrl" -ForegroundColor Green
+
+        # Step 6: Microsoft Places inventory.
+        Write-Host "[01 | Bootstrap] Consultando inventario Microsoft Places..." -ForegroundColor Cyan
+        $report.placesInventory.buildings = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.building' -Label 'building'
+        $report.placesInventory.floors = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.floor' -Label 'floor'
+        $report.placesInventory.desks = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.desk' -Label 'desk'
+        $report.placesInventory.rooms = Get-PlacesCollection -PlaceTypeUri 'https://graph.microsoft.com/v1.0/places/microsoft.graph.room' -Label 'room'
+
+        Write-Host "[01 | Bootstrap] Places -> buildings: $($report.placesInventory.buildings.count), floors: $($report.placesInventory.floors.count), desks: $($report.placesInventory.desks.count), rooms: $($report.placesInventory.rooms.count)" -ForegroundColor Gray
+
+        # Step 7: Check if pnpClientId exists in Entra ID.
+        if (-not (Test-IsPlaceholderValue -Value $effectivePnPClientId)) {
+            $parsedGuid = [guid]::Empty
+            if (-not [guid]::TryParse($effectivePnPClientId, [ref]$parsedGuid)) {
+                throw "pnpClientId invalido (nao e GUID): $effectivePnPClientId"
+            }
+
+            $safeAppId = $parsedGuid.ToString()
+            $appUri = "https://graph.microsoft.com/v1.0/applications?`$filter=appId eq '$safeAppId'&`$select=id,appId,displayName,publicClient,requiredResourceAccess"
+            $appResp = Invoke-MgGraphRequest -Method GET -Uri $appUri -OutputType HashTable -ErrorAction Stop
+            $apps = @()
+            if ($appResp -and $appResp.ContainsKey('value') -and $null -ne $appResp['value']) {
+                $apps = @($appResp['value'] | Where-Object { $null -ne $_ })
+            }
+
+            $report.pnpApp.clientId = $safeAppId
+            if ($apps.Count -gt 0 -and $null -ne $apps[0]) {
+                $appObj = $apps[0]
+                $pnpAppExists = $true
+                $report.pnpApp.existsInEntra = $true
+                $report.pnpApp.displayName = if ($appObj.ContainsKey('displayName')) { [string]$appObj['displayName'] } else { $null }
+                if ($appObj.ContainsKey('publicClient') -and $appObj['publicClient'] -and $appObj['publicClient'].ContainsKey('isFallbackPublicClient')) {
+                    $report.pnpApp.isFallbackPublicClient = [bool]$appObj['publicClient']['isFallbackPublicClient']
+                }
+                if ($appObj.ContainsKey('requiredResourceAccess') -and $appObj['requiredResourceAccess']) {
+                    $report.pnpApp.requiredResourceAccessCount = @($appObj['requiredResourceAccess']).Count
+                }
+                Write-Host "[01 | Bootstrap] App PnP encontrado no Entra ID: $($report.pnpApp.displayName) ($safeAppId)" -ForegroundColor Green
+            }
+            else {
+                Write-Warning "App PnP ($safeAppId) nao encontrado no Entra ID deste tenant."
+            }
+        }
+        else {
+            $effectivePnPClientId = ''
+            Write-Warning 'pnpClientId nao informado ou ainda esta com placeholder.'
+        }
+
+        # Step 8: Disconnect from Graph BEFORE any PnP subprocess work.
+        Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+        $graphConnected = $false
+    }
 
     # Step 9: Optionally register PnP Entra ID app in an isolated pwsh process.
-    if (-not $pnpAppExists -and $RegisterPnPAppIfMissing) {
-        if (-not (Resolve-SmartModulePath -Name 'PnP.PowerShell')) {
-            throw 'Modulo PnP.PowerShell e obrigatorio para -RegisterPnPAppIfMissing. Execute com -AutoInstallModules ou instale o modulo.'
-        }
-
+    if (-not $skipGraphDueToWhatIf -and -not $pnpAppExists -and $RegisterPnPAppIfMissing) {
         $appDisplayName = [string]$cfg.pnpAppDisplayName
         if ($PSCmdlet.ShouldProcess($appDisplayName, 'Registrar aplicativo Entra ID para login interativo do PnP.PowerShell')) {
+            if (-not (Resolve-SmartModulePath -Name 'PnP.PowerShell')) {
+                throw 'Modulo PnP.PowerShell e obrigatorio para -RegisterPnPAppIfMissing. Execute com -AutoInstallModules ou instale o modulo.'
+            }
+
             $tempResultFile = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("places-pnp-app-" + [guid]::NewGuid().ToString('N') + '.json')
             try {
                 Write-Host "[01 | Bootstrap] Registrando aplicativo Entra ID '$appDisplayName' em processo pwsh isolado..." -ForegroundColor Yellow
@@ -468,10 +510,15 @@ $utf8NoBom = New-Object 'System.Text.UTF8Encoding' ($false)
                 }
             }
         }
+        else {
+            $skipRegMsg = 'Registro do aplicativo PnP no Entra ID ignorado devido a -WhatIf.'
+            $report.pnpApp.registrationGuidance = $skipRegMsg
+            $report.warnings.Add($skipRegMsg)
+        }
     }
 
     # Step 10: Update config file if requested.
-    if ($UpdateConfigFile) {
+    if (-not $skipGraphDueToWhatIf -and $UpdateConfigFile) {
         $targetConfigPath = if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
             $effectiveConfigPath
         }
@@ -497,6 +544,9 @@ $utf8NoBom = New-Object 'System.Text.UTF8Encoding' ($false)
             $report.configUpdated = $true
             $report.configPathUsed = $targetConfigPath
             Write-Host "[01 | Bootstrap] Configuracao atualizada: $targetConfigPath" -ForegroundColor Green
+        }
+        else {
+            Write-Host "[01 | Bootstrap] [WhatIf] Atualizacao de configuracao ignorada: $targetConfigPath" -ForegroundColor DarkGray
         }
     }
 

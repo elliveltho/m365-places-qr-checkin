@@ -12,7 +12,7 @@
     "groupId": "5c03119e-3074-46fd-976b-c60198311f70",
     "group": { "default": "Microsoft Places" },
     "title": { "default": "Microsoft Places QR Check-In" },
-    "description": { "default": "Check-in híbrido de escritório (Work Location) e estação de trabalho (Desk) no Microsoft Places via QR Code" },
+    "description": { "default": "Check-in híbrido de escritório (Work Location), estação de trabalho (Desk) e sala (Room) no Microsoft Places via QR Code" },
     "officeFabricIconFontName": "POI",
     "properties": {
       "defaultPlaceId": "",

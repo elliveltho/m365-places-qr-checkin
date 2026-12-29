@@ -2,6 +2,30 @@
 
 Todas as mudanças relevantes deste projeto são documentadas neste arquivo seguindo [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [1.0.1] - 2026-12-29
+
+### Adicionado
+- **Suporte completo a salas reserváveis (`#microsoft.graph.room`) ponta a ponta:**
+  - Fallback para a propriedade raiz `emailAddress` em `PlacesHybridGraphService.ts` (salas Graph não expõem `mailboxDetails.emailAddress` como mesas).
+  - Descoberta controlada por `includeRooms` (padrão `true`) nos scripts `01-Test-PrerequisitesAndBootstrap.ps1` e `04-Export-PlacesQrCodes.ps1` (e em `config/deploy.example.json`).
+  - Interface dedicada com badge localizado (`badgeRoom`, PT-BR e EN-US) em `OfficeCheckInWebPart.ts`.
+  - Badge `SALA RESERVÁVEL / MEETING ROOM` no template `printable-cards.html` e exemplo público `contoso-hq-room-2b.png/.svg` em `assets/qr/examples/`.
+- **Guardrails de execução e rollback nos scripts PowerShell:**
+  - `[CmdletBinding(SupportsShouldProcess)]` (`-WhatIf`) em `04-Export-PlacesQrCodes.ps1`, uniformizando o suporte a `-WhatIf` nos 5 scripts (`01`–`05`).
+  - Switch `-SkipRecycleBin` (restrito ao uso conjunto com `-Uninstall -RemoveSite`) em `05-Deploy-AllAndVerify.ps1`.
+- **Resiliência HTTP e sanitização reforçada:**
+  - Helpers `isThrottlingOrUnavailableError` e `getFriendlyGraphErrorMessage` para tratar respostas HTTP `429`/`503` com leitura de `Retry-After` (sem retry automático em operações `POST`).
+  - Redação recursiva de tokens JWT brutos (`eyJ...`) em `Remove-SensitiveFields` (`deploy/PlacesDeploy.Common.psm1`).
+- **Suíte expandida de testes unitários:** **38 testes Jest** aprovados (incluindo salas `#microsoft.graph.room`, eventos `isAllDay`, datas `YYYY-MM-DD`, frações de segundo de 7 dígitos, `iCalUId` com caracteres `+/=`, erros `429`/`503` com `Retry-After` e ciclos por alias na hierarquia).
+
+### Corrigido
+- **`deploy/PlacesDeploy.Common.psm1` e `deploy/05-Deploy-AllAndVerify.ps1`:** redirecionamento `| Out-Host` em subprocessos `pwsh` isolados, impedindo que avisos do WAM poluam o *return pipeline* (evitando retorno `Object[]` inesperado em `$verifyResult.allChecksPassed`).
+- **`deploy/05-Deploy-AllAndVerify.ps1` (`-Uninstall`):** correspondência resiliente no App Catalog por `Id` (`UniqueId`), `ProductId` e `Title`; execução de `Uninstall-PnPApp` no site antes da remoção do catálogo; passagem dinâmica de `-Force` e uso consistente de `$existingApp.Id` em `Unpublish-PnPApp` e `Remove-PnPApp`.
+- **`deploy/05-Deploy-AllAndVerify.ps1` (`-VerifyOnly`):** fallback multi-etapas para localizar páginas `SingleWebPartAppPage` (`/pages` sem cast → `canvasLayout` → busca direta na biblioteca `Site Pages` por `displayName` localizado como `Site Pages`, `Páginas do Site`, `Páginas del sitio`, `Pages du site`, etc., com consulta explícita a `/items/{id}/fields` e `/versions`).
+- **`PlacesHybridGraphService.ts`:** parse seguro de datas `YYYY-MM-DD` e timestamps com frações de segundo de 7 dígitos, avaliação correta de eventos `isAllDay` em fuso local e proteção contra ciclos por alias em `_populateAncestors`.
+- **`OfficeCheckInWebPart.ts`:** bloqueio estrito contra duplo clique concorrente (`_fetchInFlight` / `_submitting`), limpeza de estado em erro de URL e validação HTTPS sem credenciais embutidas.
+- **Pacote SPFx recompilado:** `src/spfx-checkin/sharepoint/solution/places-qr-checkin.sppkg` atualizado (`31.876 bytes`, `0` erros e `0` warnings).
+
 ## [1.0.0] - 2026-12-29
 
 ### Adicionado
