@@ -319,14 +319,20 @@ try {
     $connected = $true
 
     $graphSpResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$graphAppId'&`$select=id,appId,displayName" -OutputType HashTable -ErrorAction Stop
-    $graphSpList = if ($graphSpResp -and $graphSpResp.ContainsKey('value') -and $null -ne $graphSpResp['value']) { @($graphSpResp['value'] | Where-Object { $null -ne $_ }) } else { @() }
+    $graphSpList = @()
+    if ($graphSpResp -and $graphSpResp.ContainsKey('value') -and $null -ne $graphSpResp['value']) {
+        $graphSpList = @($graphSpResp['value'] | Where-Object { $null -ne $_ })
+    }
     if ($graphSpList.Count -eq 0) {
         throw "Service Principal do Microsoft Graph ($graphAppId) nao encontrado."
     }
     $graphSpId = [string]$graphSpList[0]['id']
 
     $spfxSpResp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$spfxAppId'&`$select=id,appId,displayName,accountEnabled" -OutputType HashTable -ErrorAction Stop
-    $spfxSpList = if ($spfxSpResp -and $spfxSpResp.ContainsKey('value') -and $null -ne $spfxSpResp['value']) { @($spfxSpResp['value'] | Where-Object { $null -ne $_ }) } else { @() }
+    $spfxSpList = @()
+    if ($spfxSpResp -and $spfxSpResp.ContainsKey('value') -and $null -ne $spfxSpResp['value']) {
+        $spfxSpList = @($spfxSpResp['value'] | Where-Object { $null -ne $_ })
+    }
     $spfxCreated = $false
     $spfxEnabledUpdated = $false
     if ($spfxSpList.Count -eq 0) {
@@ -346,7 +352,10 @@ try {
 
     $grantUri = "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?`$filter=clientId eq '$spfxSpId' and resourceId eq '$graphSpId'"
     $grantResp = Invoke-MgGraphRequest -Method GET -Uri $grantUri -OutputType HashTable -ErrorAction Stop
-    $grantValues = if ($grantResp -and $grantResp.ContainsKey('value') -and $null -ne $grantResp['value']) { @($grantResp['value']) } else { @() }
+    $grantValues = @()
+    if ($grantResp -and $grantResp.ContainsKey('value') -and $null -ne $grantResp['value']) {
+        $grantValues = @($grantResp['value'])
+    }
     $allPrincipalsGrant = $grantValues | Where-Object { $null -ne $_ -and $_['consentType'] -eq 'AllPrincipals' } | Select-Object -First 1
 
     $action = 'unchanged'

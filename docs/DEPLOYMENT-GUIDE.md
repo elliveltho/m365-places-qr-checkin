@@ -178,9 +178,9 @@ pwsh -NoProfile -File .\deploy\05-Deploy-AllAndVerify.ps1 `
   -VerifyOnly
 ```
 
-> **Sessão interativa WAM/browser e matriz honesta de validação:**
-> - **Validados em tenant real / CLI:** etapas `01`, `02`, `03`, `04` (incluindo descoberta de `room` com `includeRooms: true`) e guardrails de CLI/`-WhatIf`.
-> - **Validados via AST, testes unitários de helpers e `-WhatIf`:** `05 -VerifyOnly` (com fallback multi-idioma em `Site Pages` / `Páginas do Site` para páginas `SingleWebPartAppPage`) e o ciclo destrutivo `-Uninstall -Force` + re-deploy limpo.
+> **Matriz de validação em tenant real:**
+> - **Validados ao vivo:** etapas `01`, `02`, `03` (incluindo reexecução idempotente), `04` (com `includeRooms: true`), guardrails CLI/`-WhatIf` (6/6), **`05 -VerifyOnly`** (positivo `exit 0` via `sitePagesList` e negativo `exit 1` pós-rollback), **`05 -Uninstall -Force`** (removendo página, app do site e item do App Catalog por `UniqueId`) e re-deploy ponta a ponta via `05 -SkipQrGeneration -Force`.
+> - **Validados apenas via AST / testes unitários / `-WhatIf`:** flags opcionais `-RemoveSite`, `-SkipRecycleBin` e `-RevokeSharedSpfxPermissions` do `-Uninstall`.
 > - Em execução ao vivo, tanto a descoberta Graph da etapa `04` quanto o `-VerifyOnly` da etapa `05` exigem sessão interativa concluída no navegador ou no Web Account Manager (WAM) do Windows.
 
 ---
