@@ -1,0 +1,22 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/spfx/client-side-web-part-manifest.schema.json",
+  "id": "91e8db6f-8b76-4fd9-a24d-1ea8b8419c2c",
+  "alias": "OfficeCheckInWebPart",
+  "componentType": "WebPart",
+  "version": "*",
+  "manifestVersion": 2,
+  "requiresCustomScript": false,
+  "supportedHosts": ["SharePointWebPart", "TeamsPersonalApp", "TeamsTab", "SharePointFullPage"],
+  "supportsThemeVariants": true,
+  "preconfiguredEntries": [{
+    "groupId": "5c03119e-3074-46fd-976b-c60198311f70",
+    "group": { "default": "Microsoft Places" },
+    "title": { "default": "Microsoft Places QR Check-In" },
+    "description": { "default": "Check-in híbrido de escritório (Work Location) e estação de trabalho (Desk) no Microsoft Places via QR Code" },
+    "officeFabricIconFontName": "POI",
+    "properties": {
+      "defaultPlaceId": "",
+      "placesPortalUrl": "https://places.cloud.microsoft"
+    }
+  }]
+}

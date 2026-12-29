@@ -1,0 +1,24 @@
+{
+  "tenantId": "00000000-0000-0000-0000-000000000000",
+  "expectedAdminUpn": "admin@contoso.onmicrosoft.com",
+  "spoHostname": "contoso.sharepoint.com",
+  "spoAdminUrl": "https://contoso-admin.sharepoint.com",
+  "pnpClientId": "00000000-0000-0000-0000-000000000000",
+  "pnpAppDisplayName": "PnP-Places-QRCheckIn-Admin",
+  "appCatalogRelativePath": "/sites/appcatalog",
+  "siteRelativePath": "/sites/CheckIn",
+  "siteTitle": "Microsoft Places Check-In",
+  "siteLcid": 1046,
+  "timeZoneId": 13,
+  "pageName": "checkin.aspx",
+  "grantAllInternalUsersRead": true,
+  "defaultPlaceId": "",
+  "qrGeneration": {
+    "autoDiscoverFromGraph": true,
+    "includeBuildings": true,
+    "includeFloors": true,
+    "includeDesks": true,
+    "outputDirectory": "assets/qr/generated",
+    "staticPlaces": []
+  }
+}

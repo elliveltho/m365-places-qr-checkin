@@ -1,0 +1,66 @@
+{
+  "generatedAtUtc": "2026-12-29T12:28:26.342Z",
+  "spoHostname": "contoso.sharepoint.com",
+  "targetPage": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx",
+  "securityNotes": [
+    "Cada QR Code contém exclusivamente a URL HTTPS da página SharePoint + parâmetro público ?placeId=<UUID>.",
+    "Zero tokens, zero credenciais, zero segredos e zero dados pessoais (PII) no QR Code.",
+    "O placeId deve sempre ser validado autoritativamente no Microsoft Graph pela web part SPFx."
+  ],
+  "items": [
+    {
+      "slug": "contoso-hq-building",
+      "placeType": "building",
+      "displayName": "Contoso HQ",
+      "placeId": "11111111-1111-4111-8111-111111111111",
+      "buildingPlaceId": "11111111-1111-4111-8111-111111111111",
+      "buildingName": "Contoso HQ",
+      "floorName": "",
+      "sectionName": "",
+      "addressText": "100 Main Street, Redmond, WA",
+      "url": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx?placeId=11111111-1111-4111-8111-111111111111",
+      "files": {
+        "png": "contoso-hq-building.png",
+        "pngBytes": 5028,
+        "svg": "contoso-hq-building.svg",
+        "svgBytes": 2987
+      }
+    },
+    {
+      "slug": "contoso-hq-floor-2",
+      "placeType": "floor",
+      "displayName": "Andar 2 - Colaboração",
+      "placeId": "22222222-2222-4222-8222-222222222222",
+      "buildingPlaceId": "11111111-1111-4111-8111-111111111111",
+      "buildingName": "Contoso HQ",
+      "floorName": "Andar 2",
+      "sectionName": "",
+      "addressText": "100 Main Street, Redmond, WA",
+      "url": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx?placeId=22222222-2222-4222-8222-222222222222",
+      "files": {
+        "png": "contoso-hq-floor-2.png",
+        "pngBytes": 4950,
+        "svg": "contoso-hq-floor-2.svg",
+        "svgBytes": 2914
+      }
+    },
+    {
+      "slug": "contoso-hq-desk-2a-01",
+      "placeType": "desk",
+      "displayName": "Mesa 2A-01",
+      "placeId": "33333333-3333-4333-8333-333333333333",
+      "buildingPlaceId": "11111111-1111-4111-8111-111111111111",
+      "buildingName": "Contoso HQ",
+      "floorName": "Andar 2",
+      "sectionName": "Ala A",
+      "addressText": "100 Main Street, Redmond, WA",
+      "url": "https://contoso.sharepoint.com/sites/CheckIn/SitePages/checkin.aspx?placeId=33333333-3333-4333-8333-333333333333",
+      "files": {
+        "png": "contoso-hq-desk-2a-01.png",
+        "pngBytes": 5008,
+        "svg": "contoso-hq-desk-2a-01.svg",
+        "svgBytes": 2921
+      }
+    }
+  ]
+}

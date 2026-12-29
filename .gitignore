@@ -1,0 +1,40 @@
+# Credenciais, tokens e segredos
+.env
+.env.*
+*.token*
+*.secret*
+*.key
+*.pem
+*.pfx
+*.cer
+*.authrecord*.json
+config/*.local.json
+config/local*.json
+config/tenant.json
+
+# Workspace local com artefatos históricos do laboratório
+.local-workspace/
+
+# QR codes gerados localmente
+assets/qr/generated/
+
+# Logs operacionais e saídas de auditoria
+logs/
+logs/*.json
+logs/*.log
+logs/*.txt
+logs/*.csv
+
+# Dependências e arquivos temporários
+node_modules/
+src/spfx-checkin/lib/
+src/spfx-checkin/lib-commonjs/
+src/spfx-checkin/dist/
+src/spfx-checkin/temp/
+src/spfx-checkin/release/
+src/spfx-checkin/jest-output/
+src/spfx-checkin/.heft/
+*.log
+*.tmp
+Thumbs.db
+.DS_Store
