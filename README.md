@@ -1,5 +1,6 @@
 # Microsoft Places QR Check-In (SPFx)
 
+[![Gitleaks Secret Scan](https://github.com/elliveltho/m365-places-qr-checkin/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/elliveltho/m365-places-qr-checkin/actions/workflows/gitleaks.yml)
 ![SPFx 1.24.2](https://img.shields.io/badge/SPFx-1.24.2-0078D4?logo=microsoftsharepoint&logoColor=white)
 ![PowerShell 7+](https://img.shields.io/badge/PowerShell-7%2B-5391FE?logo=powershell&logoColor=white)
 ![Microsoft Graph v1.0](https://img.shields.io/badge/Microsoft%20Graph-v1.0-0078D4?logo=microsoft&logoColor=white)
@@ -205,3 +206,13 @@ Identificadores públicos da solução:
 - [SECURITY.md](SECURITY.md) — Política de segurança, escopos delegados e divulgação responsável.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Padrões de código, checklist de sanitização e fluxo de PR.
 - [LICENSE](LICENSE) — Licença MIT.
+
+---
+
+## Autor e Portfólio
+
+Mantido por **Elliveltho Barbosa** — [github.com/elliveltho](https://github.com/elliveltho)
+
+- **[m365-toolkit](https://github.com/elliveltho/m365-toolkit)** — Toolkit PowerShell 7 read-only para auditoria e governança Microsoft 365 (MS-102)
+- **[certifica-studio](https://github.com/elliveltho/certifica-studio)** — Engenharia de conteúdo educacional e laboratórios práticos para certificações Microsoft (MS-102, MD-102)
+- **[infraestrutura-ia](https://github.com/elliveltho/infraestrutura-ia)** — Arquitetura de referência Zero Trust para operação de IA local multi-agente
